@@ -1,3 +1,4 @@
+import Combine
 import CoreLocation
 import XCTest
 @testable import StikDebug
@@ -66,6 +67,46 @@ final class RoutePlaybackTests: XCTestCase {
         XCTAssertLessThan(session.traveled - heldDistance, 4, "Paused time must not advance the route")
         XCTAssertEqual(session.plannedRoute?.stops.count, 2)
         XCTAssertEqual(transport.maximumActiveCalls, 1)
+    }
+
+    func testUnblockedStartAndResumeExposePlayingImmediatelyAndSkipDuplicateUpdates() async throws {
+        let session = LocationSimulationSession(tickInterval: 1, sender: { _ in 0 })
+        defer { session.stop() }
+        var planned = route()
+        let accepted = await session.play(planned)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(session.playbackState, .playing)
+        session.pausePlayback()
+        XCTAssertEqual(session.playbackState, .paused)
+        session.resumePlayback()
+        XCTAssertEqual(session.playbackState, .playing)
+        var routeUpdates = 0
+        let token = session.$plannedRoute.dropFirst().sink { _ in routeUpdates += 1 }
+        defer { token.cancel() }
+        planned.speedSegments = [.init(startDistance: 0, endDistance: planned.distance, metersPerSecond: 15)]
+        XCTAssertTrue(session.applyRoadMetadata(planned))
+        XCTAssertTrue(session.applyRoadMetadata(planned))
+        XCTAssertEqual(routeUpdates, 1)
+    }
+
+    func testBadPointAndZeroLengthRouteDoNotInterruptAnActiveTrip() async throws {
+        let transport = ControlledTransport()
+        let session = LocationSimulationSession(tickInterval: 1, sender: transport.send)
+        defer { session.stop() }
+        let current = route()
+        await assertPlay(session, current)
+        let invalid = CLLocationCoordinate2D(latitude: 91, longitude: -112)
+        let pinAccepted = await session.setStationary(invalid)
+        XCTAssertFalse(pinAccepted)
+        var malformed = route()
+        malformed.coordinates.insert(invalid, at: 1)
+        let routeAccepted = await session.play(malformed)
+        XCTAssertFalse(routeAccepted)
+        let zeroLength = await session.play(route(endLatitude: 33))
+        XCTAssertFalse(zeroLength)
+        XCTAssertEqual(transport.calls.count, 1)
+        XCTAssertEqual(session.playbackState, .playing)
+        XCTAssertEqual(session.plannedRoute?.id, current.id)
     }
 
     func testFailedTransmissionFreezesAtLastAcceptedPosition() async throws {
@@ -333,17 +374,23 @@ final class RoutePlaybackTests: XCTestCase {
 
     func testArrivalAndEndHoldTheAcceptedCoordinate() async throws {
         let transport = ControlledTransport()
-        let session = LocationSimulationSession(tickInterval: 0.02, holdInterval: 0.02, sender: transport.send)
+        let arrival = Date(timeIntervalSince1970: 100_000)
+        var now = arrival
+        let session = LocationSimulationSession(tickInterval: 0.02, holdInterval: 0.02, wallNow: { now }, sender: transport.send)
         defer { session.stop() }
         session.speedMetersPerSecond = 10
         await assertPlay(session, route(endLatitude: 33.000001))
         try await waitUntil { session.playbackState == .arrived }
+        XCTAssertEqual(session.arrivedAt, arrival)
+        now = arrival.addingTimeInterval(600)
         let arrivalPoint = session.coordinate
         let arrivedCallCount = transport.calls.count
         try await waitUntil { transport.calls.count >= arrivedCallCount + 2 }
         for call in transport.calls.dropFirst(arrivedCallCount) { assertSameCoordinate(call.point, arrivalPoint) }
         XCTAssertEqual(session.remainingDistance, 0)
+        XCTAssertEqual(session.arrivedAt, arrival, "Holding must not advance the arrival clock")
         await session.endPlayback()
+        XCTAssertNil(session.arrivedAt)
         XCTAssertTrue(session.isActive)
         assertSameCoordinate(session.coordinate, arrivalPoint)
         XCTAssertNil(session.plannedRoute)
@@ -351,6 +398,108 @@ final class RoutePlaybackTests: XCTestCase {
         try await waitUntil { transport.calls.count > endedCallCount }
         assertSameCoordinate(transport.calls.last?.point, arrivalPoint)
         XCTAssertEqual(transport.maximumActiveCalls, 1)
+    }
+
+    func testRemainingPathAdvancesOnlyAfterAcceptanceAndResetsOnReplacement() async throws {
+        let transport = ControlledTransport(blockedCalls: [1])
+        let session = LocationSimulationSession(tickInterval: 0.02, sender: transport.send)
+        defer { transport.releaseAll(); session.stop() }
+        let first = route()
+        await assertPlay(session, first)
+        try await waitUntil { transport.calls.count == 2 }
+        assertSameCoordinate(session.remainingRouteCoordinates.first, first.coordinates.first)
+        session.pausePlayback()
+        transport.release(1)
+        try await waitUntil { session.traveled > 0 }
+        assertSameCoordinate(session.remainingRouteCoordinates.first, transport.calls[1].point)
+        assertSameCoordinate(session.remainingRouteCoordinates.last, first.coordinates.last)
+        let replacement = route(endLatitude: 33.02)
+        await assertPlay(session, replacement)
+        assertSameCoordinate(session.remainingRouteCoordinates.first, replacement.coordinates.first)
+        assertSameCoordinate(session.remainingRouteCoordinates.last, replacement.coordinates.last)
+        await session.endPlayback()
+        XCTAssertTrue(session.remainingRouteCoordinates.isEmpty)
+    }
+
+    func testEditingDuringRedAtAVisitRetainsTheVisitThroughLateMetadata() async throws {
+        let session = LocationSimulationSession(tickInterval: 0.01, sender: { _ in 0 })
+        defer { session.stop() }
+        let stops = [SimulationStop(title: "A", coordinate: .init(latitude: 33, longitude: -112)),
+                     SimulationStop(title: "Visit", coordinate: .init(latitude: 33.000001, longitude: -112), dwellSeconds: 15),
+                     SimulationStop(title: "B", coordinate: .init(latitude: 33.00001, longitude: -112))]
+        let shape = RouteGeometry(stops.map(\.coordinate))
+        var original = PlannedRoute(coordinates: shape.points, stopDistances: Array(shape.distances.dropFirst()), stops: stops)
+        original.trafficLights = [.init(distance: original.stopDistances[0], delaySeconds: 45)]
+        session.speedMetersPerSecond = 1_000
+        await assertPlay(session, original)
+        try await waitUntil { session.currentWait?.kind == .trafficLight }
+        _ = await session.pauseAndWait()
+        let applied = await session.applyEditedRoute(original, replacingRouteID: original.id)
+        XCTAssertTrue(applied)
+        var late = try XCTUnwrap(session.plannedRoute)
+        late.speedSegments = [.init(startDistance: 0, endDistance: late.distance, metersPerSecond: 10)]
+        XCTAssertTrue(session.applyRoadMetadata(late))
+        session.skipCurrentWait()
+        XCTAssertEqual(session.playbackState, .paused)
+        XCTAssertEqual(session.remainingDuration, 15 + late.distance / 10, accuracy: 0.001)
+        session.resumePlayback()
+        try await waitUntil { session.currentWait?.kind == .stop(title: "Visit") }
+        XCTAssertEqual(session.traveled, 0)
+        session.skipCurrentWait()
+        try await waitUntil { session.playbackState == .arrived }
+        XCTAssertTrue(session.remainingRouteCoordinates.isEmpty)
+    }
+
+    func testChangingAddressOfStopReachedDuringEditKeepsNewAddress() async throws {
+        let session = LocationSimulationSession(tickInterval: 0.01, sender: { _ in 0 })
+        defer { session.stop() }
+        let stops = [SimulationStop(title: "A", coordinate: .init(latitude: 33, longitude: -112)),
+                     SimulationStop(title: "Old", coordinate: .init(latitude: 33.000001, longitude: -112), dwellSeconds: 30),
+                     SimulationStop(title: "B", coordinate: .init(latitude: 33.00001, longitude: -112))]
+        let shape = RouteGeometry(stops.map(\.coordinate))
+        let original = PlannedRoute(coordinates: shape.points, stopDistances: Array(shape.distances.dropFirst()), stops: stops)
+        var draft = original
+        draft.stops[1].title = "New"
+        draft.stops[1].coordinate.latitude = 33.000008
+        draft.coordinates = draft.stops.map(\.coordinate)
+        draft.stopDistances = Array(RouteGeometry(draft.coordinates).distances.dropFirst())
+        session.speedMetersPerSecond = 1_000
+        await assertPlay(session, original)
+        try await waitUntil { session.currentWait?.kind == .stop(title: "Old") }
+        let applied = await session.applyEditedRoute(draft, replacingRouteID: original.id)
+        XCTAssertTrue(applied)
+        XCTAssertEqual(session.remainingStops.map(\.title), ["New", "B"])
+        session.skipCurrentWait()
+        try await waitUntil { session.currentWait?.kind == .stop(title: "New") }
+        session.skipCurrentWait()
+        try await waitUntil { session.playbackState == .arrived }
+    }
+
+    func testStaleRoadReplanCannotLeaveNewTripPaused() async throws {
+        var gate: CheckedContinuation<PlannedRoute, Error>?
+        let session = LocationSimulationSession(tickInterval: 0.02, replanEditedRoute: { _ in
+            try await withCheckedThrowingContinuation { gate = $0 }
+        }, sender: { _ in 0 })
+        defer { gate?.resume(throwing: CancellationError()); session.stop() }
+        let original = route()
+        await assertPlay(session, original)
+        try await waitUntil { session.traveled > 0 }
+        var draft = route(endLatitude: 34.01)
+        draft.coordinates[0] = .init(latitude: 34, longitude: -112)
+        draft.stops[0].coordinate = draft.coordinates[0]
+        draft.stopDistances = [RouteGeometry(draft.coordinates).length]
+        let edit = Task { @MainActor in await session.applyEditedRoute(draft, replacingRouteID: original.id) }
+        try await waitUntil { gate != nil }
+        await session.endPlayback()
+        let new = route(endLatitude: 33.02)
+        await assertPlay(session, new)
+        try await waitUntil { session.playbackState == .playing && session.traveled > 0 }
+        gate?.resume(returning: draft)
+        gate = nil
+        let stale = await edit.value
+        XCTAssertFalse(stale)
+        XCTAssertEqual(session.plannedRoute?.id, new.id)
+        XCTAssertEqual(session.playbackState, .playing)
     }
 
 
@@ -450,6 +599,7 @@ final class RoutePlaybackTests: XCTestCase {
         let applied = await applying.value
         XCTAssertTrue(applied)
         XCTAssertEqual(session.playbackState, .paused)
+        XCTAssertEqual(session.plannedRoute?.roadSampleSeed, original.id)
         assertSameCoordinate(session.plannedRoute?.coordinates.first, requestedStops.first?.coordinate)
     }
 

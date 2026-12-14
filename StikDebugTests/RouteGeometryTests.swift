@@ -38,4 +38,18 @@ final class RouteGeometryTests: XCTestCase {
         XCTAssertEqual(abs(point.longitude), 180, accuracy: 0.00001)
         XCTAssertLessThan(geometry.length, 23000)
     }
+
+    func testRemainingPathStartsOnInterpolatedDotAndSkipsDuplicateLegVertices() throws {
+        let a = CLLocationCoordinate2D(latitude: 33, longitude: -112)
+        let b = CLLocationCoordinate2D(latitude: 33.01, longitude: -112)
+        let c = CLLocationCoordinate2D(latitude: 33.02, longitude: -112)
+        let geometry = RouteGeometry([a, b, b, c])
+        let atStop = geometry.remainingCoordinates(from: geometry.distances[1])
+        XCTAssertEqual(atStop.map(\.latitude), [b.latitude, c.latitude])
+        let halfway = geometry.remainingCoordinates(from: geometry.distances[1] / 2)
+        XCTAssertEqual(try XCTUnwrap(halfway.first?.latitude), 33.005, accuracy: 1e-8)
+        XCTAssertEqual(halfway.last?.latitude, c.latitude)
+        XCTAssertTrue(geometry.remainingCoordinates(from: geometry.length).isEmpty)
+        XCTAssertTrue(RouteGeometry([]).remainingCoordinates(from: 0).isEmpty)
+    }
 }

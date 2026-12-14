@@ -107,7 +107,7 @@ final class JITEnableContext {
         if strings.isEmpty {
             return body(nil, 0)
         }
-        var cStrings: [UnsafeMutablePointer<CChar>?] = strings.map { strdup($0) }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = strings.map { strdup($0) }
         defer { cStrings.forEach { free($0) } }
         return cStrings.withUnsafeBufferPointer { buffer in
             buffer.baseAddress!.withMemoryRebound(to: UnsafePointer<CChar>?.self, capacity: buffer.count) { rebound in

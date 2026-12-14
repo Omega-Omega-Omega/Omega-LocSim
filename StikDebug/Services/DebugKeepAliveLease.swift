@@ -44,7 +44,7 @@ final class DebugKeepAliveLease {
         isActive = true
         stateLock.unlock()
 
-        runOnMain {
+        runOnMain { [self] in
             BackgroundAudioManager.shared.requestStart()
             BackgroundLocationManager.shared.requestStart()
             self.backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "StikDebugDebugSession") { [weak self] in

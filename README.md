@@ -2,7 +2,19 @@
 
 Omega LocSim is an iPhone location simulator built from [StikDebug](https://github.com/StikDebug/StikDebug), with a native MapKit interface and Liquid Glass controls.
 
-## Version 3.3.2
+## Version 3.5.0 (13) · public build
+
+Start on the map, open a place or a recent trip, and tap **Build Route**. Swipe up for departure time, speed and traffic lights. The ETA, Save and Go stay within reach. The blue dot follows the simulated trip. Tap the speed badge for pace controls or Options for an arrival target.
+
+Omega now matches Arizona roads and signals on the device after MapKit provides the path. **Online Road Details** is optional and off by default. Missing limits use estimates or your fallback speed. Red lights and waits are simulated. Coverage is incomplete. The app uses [OpenStreetMap data](https://www.openstreetmap.org/copyright) under ODbL. See [coverage and attribution](ROAD-DATA.md).
+
+This unsigned build supports **pairing-file import**. It excludes the personal StikPair integration. Sign the IPA before installing. See the [release notes](RELEASE_NOTES.md). Both builds use `com.omega.locsim` and [OmegaLocSimPeel](branding/omega-locsim-peel/README.md). Installing one over the other replaces the app.
+
+[Controls](FEATURES.md) · [Build and simulator checks](IMPLEMENTATION.md) · [Road database](ROAD-DATA.md)
+
+## Previous releases
+
+### Version 3.3.2
 
 Version 3.3.2 (build 11) smooths map following, sheet changes, status symbols, and route controls. Search results keep stable identities while suggestions change, and dragging a sheet cancels a pending automatic scroll. Reduce Motion uses fades and disables camera animation.
 
@@ -14,7 +26,7 @@ The generic iOS Release build and unsigned IPA integrity checks passed. See [rel
 
 Version 3.3.1 (build 10) repairs progressive road-data loading. Smaller chunks publish limits and lights sooner; Go keeps loading after a fallback start, imported paths load details, and editing no longer cancels the active route's request. Partial progress is visible. Busy servers produce a retry countdown, with continued backoff while a route is active. Late updates keep accepted progress and the latest Arrive By target, adjusting lights and pace together.
 
-**Current limitation:** both approved public road-data APIs were unavailable in the October 23 probes. The primary reported a full worker queue; both tiny GET/POST queries timed out. These fixes improve loading and recovery but cannot supply mapped data while the servers are down. The 3.3.1 isolated suite passes **120 checks** (115 XCTest and 5 Swift Testing), two delayed-data/failure simulator integration checks pass, and the signed Release build succeeds; physical acceptance is not claimed. The final Release is locally built; its physical installation and acceptance checks are pending.
+Both approved public road-data APIs were unavailable in the October 23 probes. The primary reported a full worker queue; both tiny GET/POST queries timed out. These fixes improve loading and recovery but cannot supply mapped data while the servers are down. The 3.3.1 isolated suite passes **120 checks** (115 XCTest and 5 Swift Testing), two delayed-data/failure simulator integration checks pass, and the signed Release build succeeds; physical acceptance is not claimed. The final Release is locally built; its physical installation and acceptance checks are pending.
 
 ### Interface introduced in 3.3.0
 

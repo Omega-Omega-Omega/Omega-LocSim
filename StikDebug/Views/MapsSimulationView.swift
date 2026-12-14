@@ -6,7 +6,19 @@ struct LocationSimulationView: View {
     @ObservedObject private var session = LocationSimulationSession.shared
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var sheetVisible = true
-    @State private var detent: PresentationDetent = .height(290)
+    @State private var detent: PresentationDetent = .height(386)
+    @State private var presentedHeight: CGFloat = 386
+    @State private var mapLayer = OmegaMapLayer.standard
+    @State private var selectedSubtitle: String?
+    @State private var mapPick = false
+    @State private var cameraBeforeEditing: MapCameraPosition?
+    @State private var followedBeforeEditing = false
+    @State private var pendingLibraryAction: (() -> Void)?
+    @State private var showEndActions = false
+    @State private var isSettingLocation = false
+    @StateObject private var currentLocation = OmegaCurrentLocation()
+    @Namespace private var searchGlass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var query = ""
     @StateObject private var placeSearch = OmegaPlaceSearch()
     @StateObject private var library = OmegaPlaceLibrary()
@@ -58,12 +70,16 @@ struct LocationSimulationView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var followsSimulation = false
+    @State private var focusFlight: MapCamera?
+    @State private var focusGeneration = 0
+    @State private var isFocusing = false
     @State private var previousAcceptedCoordinate: CLLocationCoordinate2D?
     @State private var simulatedHeading = 0.0
     @State private var visibleMapHeading = 0.0
     @State private var lastFollowUpdate: Date?
     @State private var mapSize = CGSize(width: 430, height: 932)
     @FocusState private var searchFocused: Bool
+    @State private var searchEngaged = false
     @AppStorage("routeSpeedUsesMPH") private var usesMPH = true
     @AppStorage("omegaRedLightProbability") private var redLightProbability = 0.5
     @AppStorage("omegaMappedTrafficLights") private var mappedTrafficLights = true
@@ -76,6 +92,11 @@ struct LocationSimulationView: View {
         let id = UUID()
         let probability: Double
         let includesLights: Bool
+        let online: Bool
+        var source: RoadDetailSource?
+        var signalCoordinates: [UUID: CLLocationCoordinate2D] = [:]
+        var progress = 0.0
+        var mappedLimitFraction = 0.0
         var task: Task<Void, Never>?
         var isLoading = true
         var failed = false
@@ -87,6 +108,8 @@ struct LocationSimulationView: View {
     private enum SheetScrollTarget: String {
         case top = "sheet-top"
         case options = "route-options"
+        case speed = "speed-options"
+        case roads = "road-options"
     }
 
     private enum LibrarySection: String, CaseIterable, Identifiable {
@@ -101,13 +124,14 @@ struct LocationSimulationView: View {
     }
 
     private enum SheetContentIdentity: Hashable {
-        case browse, place(UUID), editor, trip
+        case browse, place(UUID), editor, stopSearch, trip
     }
 
     // Animate only user-visible state boundaries. Playback coordinates and road
     // metadata continue to update independently of the sheet's presentation.
     private var sheetContentIdentity: SheetContentIdentity {
         if tripIsVisible { return .trip }
+        if searchTarget != nil { return .stopSearch }
         if !stops.isEmpty || editing || needsStart { return .editor }
         if let selected { return .place(selected.id) }
         return .browse
@@ -115,11 +139,7 @@ struct LocationSimulationView: View {
     private var panelMotion: Animation { OmegaMotion.panel(reduceMotion: reduceMotion) }
     private var detailMotion: Animation { OmegaMotion.detail(reduceMotion: reduceMotion) }
     private var fadeMotion: Animation { OmegaMotion.fade(reduceMotion: reduceMotion) }
-    private var panelTransition: AnyTransition {
-        reduceMotion ? .opacity : .asymmetric(
-            insertion: .opacity.combined(with: .offset(y: 14)),
-            removal: .opacity.combined(with: .offset(y: -8)))
-    }
+    private var panelTransition: AnyTransition { OmegaMotion.content(reduceMotion: reduceMotion) }
     private var rowTransition: AnyTransition {
         reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 12))
     }
@@ -132,7 +152,7 @@ struct LocationSimulationView: View {
         switch searchTarget {
         case .startingLocation: return "Search starting location"
         case .replace: return "Search replacement stop"
-        case .addStop: return "Search for a stop"
+        case .addStop: return stops.count == 1 ? "Search for a destination" : "Search for a stop"
         case nil: return "Search Omega"
         }
     }
@@ -140,7 +160,7 @@ struct LocationSimulationView: View {
         switch searchTarget {
         case .startingLocation: return "Starting Location"
         case .replace: return "Replace Stop"
-        case .addStop: return "Add Stop"
+        case .addStop: return stops.count == 1 ? "Destination" : "Add Stop"
         case nil: return editing ? "Edit Route" : "Build Route"
         }
     }
@@ -179,17 +199,137 @@ struct LocationSimulationView: View {
         return "Leave Now"
     }
     private var contentFill: Color { Color(uiColor: .secondarySystemGroupedBackground).opacity(reduceTransparency ? 1 : 0.68) }
+    // Three distinct stops. A single intermediate height moves with the task.
+    private var browseDetent: PresentationDetent { .height(dynamicTypeSize.isAccessibilitySize ? 464 : 386) }
+    private var placeDetent: PresentationDetent { .height(dynamicTypeSize.isAccessibilitySize ? 520 : (session.isActive ? 316 : 250)) }
     private var compactDetent: PresentationDetent {
-        let base = dynamicTypeSize.isAccessibilitySize ? 460.0 : session.currentWait != nil ? 325.0 : 260.0
-        return .height(base + (roadMetadataAllowed ? 56 : 0))
+        let wait = session.currentWait != nil
+        if dynamicTypeSize.isAccessibilitySize {
+            return .height(session.playbackState == .arrived ? 345 : wait ? 345 : 278)
+        }
+        return .height(wait ? 260 : 204)
     }
-    private var previewDetent: PresentationDetent { .height(dynamicTypeSize.isAccessibilitySize ? 680 : 530) }
+    private var previewDetent: PresentationDetent {
+        .height(dynamicTypeSize.isAccessibilitySize ? 640 : 466)
+    }
+    private var peekDetent: PresentationDetent { .height(showsDraftActionBar ? 162 : 84) }
+    private var restingDetent: PresentationDetent {
+        switch sheetContentIdentity {
+        case .trip: return compactDetent
+        case .editor, .stopSearch: return previewDetent
+        case .place: return placeDetent
+        case .browse: return browseDetent
+        }
+    }
+    private var availableDetents: Set<PresentationDetent> {
+        [peekDetent, restingDetent, .large]
+    }
+    private var isSearching: Bool { searchEngaged || !query.isEmpty || pinTarget != nil || searchTarget != nil }
+    private var holding: Bool { session.isActive && session.plannedRoute == nil && !applyingRoute }
+    private var mapAccessoryOffset: CGFloat {
+        verticalSizeClass == .compact ? 12 : min(max(0, mapSize.height - 145), presentedHeight + 10)
+    }
+
+    /// Draw a miniature signal only on the red approaches that are still in
+    /// the preview plan. Avoid hundreds of annotations on long journeys.
+    private var previewSignals: [OmegaSignalMarker] {
+        guard !tripIsVisible, let preview, mappedTrafficLights,
+              let lookup = roadMetadataRequests[preview.id]?.signalCoordinates,
+              !lookup.isEmpty else { return [] }
+        return plannedReds(preview).prefix(32).compactMap { light in
+            guard let point = lookup[light.id] else { return nil }
+            return OmegaSignalMarker(id: light.id, point: point, seconds: light.delaySeconds)
+        }
+    }
+    private func plannedReds(_ value: PlannedRoute) -> [TrafficLightDecision] {
+        if tripIsVisible { return session.plannedRedLights }
+        let skips = arriveBy ? previewTiming(value).skipped : []
+        return value.trafficLights.filter { $0.delaySeconds > 0 && !skips.contains($0.id) }
+    }
+
     var body: some View {
+        mapCanvas
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { mapSize = $0 }
+            .sheet(isPresented: $sheetVisible) { mapSheet }
+            .tint(OmegaMapPalette.blue)
+            .onAppear {
+                if FileManager.default.fileExists(atPath: PairingFileStore.prepareURL().path) { startTunnelInBackground() }
+                if let route = session.plannedRoute ?? preview { loadRoadMetadata(for: route) }
+            }
+        .onChange(of: roadMetadataAllowed) { _, _ in refreshTrafficPlanIfNeeded() }
+        .onChange(of: mappedTrafficLights) { _, _ in refreshTrafficPlanIfNeeded() }
+        .task(id: redLightProbability) {
+            let saved = redLightProbability
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            if mappedTrafficLights, saved == redLightProbability,
+               roadMetadataRequests.values.contains(where: { $0.probability != saved }) {
+                refreshTrafficPlanIfNeeded()
+            }
+        }
+        .onChange(of: session.plannedRoute?.id) { _, _ in
+            pruneRoadMetadataRequests()
+            if let activeRoute = session.plannedRoute { loadRoadMetadata(for: activeRoute) }
+        }
+        .onChange(of: session.playbackState == .arrived) { _, arrived in
+            if arrived, let routeID = session.plannedRoute?.id { cancelRoadMetadata(for: routeID) }
+        }
+        .onChange(of: query) { _, value in
+            if !value.isEmpty { currentLocation.cancel() }
+            placeSearch.update(inlineCoordinate == nil ? value : "", region: searchRegion)
+            if !value.isEmpty { setDetent(.large) }
+        }
+        .onChange(of: tripIsVisible) { _, visible in
+            if visible {
+                syncActiveTiming()
+                // Go, Apply Changes, and closing an edit all reveal the live trip.
+                // Reset only on that transition, never for waits or metadata updates.
+                requestSheetScroll(.top)
+            }
+        }
+        .onChange(of: session.currentWait != nil) { _, _ in
+            if tripIsVisible, detent != .large && detent != peekDetent { setDetent(compactDetent) }
+        }
+        .onReceive(session.$coordinate) { point in
+            if let point, let previous = previousAcceptedCoordinate, session.plannedRoute != nil,
+               CLLocation(latitude: previous.latitude, longitude: previous.longitude)
+                .distance(from: CLLocation(latitude: point.latitude, longitude: point.longitude)) > 0.5 {
+                updateHeading(from: previous, to: point)
+            }
+            let moved = previousAcceptedCoordinate?.latitude != point?.latitude ||
+                previousAcceptedCoordinate?.longitude != point?.longitude
+            previousAcceptedCoordinate = point
+            if followsSimulation, !isFocusing, moved, !editing, let point { center(on: point, following: true) }
+        }
+        .onChange(of: currentLocation.result?.id) { _, _ in
+            if let result = currentLocation.result, searchTarget != nil { choose(result) }
+        }
+        .onChange(of: session.isActive) { _, active in
+            if !active, editing { cancelDraft() }
+        }
+        .onChange(of: setup) { _, presented in if presented { cancelSheetScroll() } }
+        .onChange(of: librarySection) { _, section in if section != nil { cancelSheetScroll() } }
+    }
+
+    // MARK: - Map and camera
+
+    private var mapCanvas: some View {
         MapReader { proxy in
             Map(position: $camera) {
                 if session.coordinate == nil { UserAnnotation() }
                 if let route {
-                    MapPolyline(coordinates: route.coordinates).stroke(OmegaMapPalette.blue, style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                    MapPolyline(coordinates: route.coordinates)
+                        .stroke(tripIsVisible ? Color.secondary.opacity(0.48) : OmegaMapPalette.routeBorder,
+                                style: StrokeStyle(lineWidth: tripIsVisible ? 6 : 10, lineCap: .round, lineJoin: .round))
+                    if !tripIsVisible || !session.remainingRouteCoordinates.isEmpty {
+                        MapPolyline(coordinates: tripIsVisible ? session.remainingRouteCoordinates : route.coordinates)
+                            .stroke(OmegaMapPalette.blue, style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round))
+                    }
+                }
+                ForEach(previewSignals) { light in
+                    Annotation("Red light", coordinate: light.point) {
+                        OmegaRedLightMarker()
+                            .accessibilityLabel("Red light, \(waitLabel(light.seconds))")
+                    }.annotationTitles(.hidden)
                 }
                 ForEach(Array(visibleStops.enumerated()), id: \.element.id) { index, stop in
                     if index != 0 || needsStart || session.plannedRoute == nil {
@@ -197,7 +337,7 @@ struct LocationSimulationView: View {
                             .tint(!needsStart && index == 0 ? OmegaMapPalette.blue : index == visibleStops.count - 1 ? .red : .orange)
                     }
                 }
-                if let selected { Marker(selected.title, coordinate: selected.coordinate) }
+                if let selected { Marker(selected.title, coordinate: selected.coordinate).tint(.red) }
                 if let point = session.coordinate {
                     Annotation("Simulated location", coordinate: point) {
                         OmegaHeadingDot(heading: simulatedHeading - visibleMapHeading)
@@ -206,47 +346,82 @@ struct LocationSimulationView: View {
                     }.annotationTitles(.hidden)
                 }
             }
-            .mapStyle(.standard(elevation: .realistic))
-            .mapControls { MapCompass(); MapScaleView() }
+            .mapStyle(mapLayer.style)
+            .mapCameraKeyframeAnimator(trigger: focusGeneration) { current in
+                let target = focusFlight ?? current
+                KeyframeTrack(\MapCamera.centerCoordinate) {
+                    CubicKeyframe(target.centerCoordinate, duration: 0.64)
+                }
+                KeyframeTrack(\MapCamera.distance) {
+                    CubicKeyframe(target.distance, duration: 0.68)
+                }
+                KeyframeTrack(\MapCamera.heading) {
+                    CubicKeyframe(continuousHeading(target.heading, from: current.heading), duration: 0.68)
+                }
+                KeyframeTrack(\MapCamera.pitch) {
+                    CubicKeyframe(target.pitch, duration: 0.68)
+                }
+            }
+            .task(id: focusGeneration) {
+                guard isFocusing else { return }
+                do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+                isFocusing = false
+                if tripIsVisible, followsSimulation, let point = session.coordinate {
+                    center(on: point, following: true)
+                }
+            }
+            // Avoid overriding the initial focus or a gesture with the dot's
+            // interpolation. The camera owns motion while following a trip.
+            .animation(reduceMotion || !tripIsVisible || followsSimulation ? nil : .linear(duration: 0.48), value: followsSimulation ? 0 : session.traveled)
+            .mapControls {
+                if !tripIsVisible { MapCompass(); MapScaleView() }
+            }
             .onMapCameraChange(frequency: .continuous) { context in
                 visibleMapHeading = continuousHeading(context.camera.heading, from: visibleMapHeading)
                 if camera.positionedByUser { followsSimulation = false }
             }
-            .onMapCameraChange(frequency: .onEnd) { context in searchRegion = context.region }
+            .onMapCameraChange(frequency: .onEnd) { context in
+                searchRegion = context.region
+                // A very early stop can interrupt the flight from route overview.
+                // Settle on the last accepted point, unless the user panned away.
+                guard tripIsVisible, followsSimulation, !isFocusing, !camera.positionedByUser,
+                      let point = session.coordinate, session.currentWait != nil else { return }
+                let offset = MKMapPoint(point).distance(to: MKMapPoint(context.camera.centerCoordinate))
+                if offset > max(80, context.camera.distance * 0.12) { center(on: point) }
+            }
             .onTapGesture { location in
                 guard session.plannedRoute == nil || editing else { return }
                 if let point = proxy.convert(location, from: .local) {
+                    if isSearching && !mapPick && (pinTarget != nil || searchTarget != nil) {
+                        searchFocused = false
+                    }
                     choose(SimulationStop(title: "Dropped Pin", coordinate: point))
                 }
             }
-            .overlay(alignment: .topTrailing) {
-                VStack(spacing: 1) {
-                    Button {
-                        if let route, tripIsVisible { followsSimulation = false; fitRouteAboveCard(route) }
-                        else { setup = true }
-                    } label: { OmegaStatusSymbol(name: tripIsVisible ? "point.topleft.down.to.point.bottomright.curvepath" : "person.crop.circle").frame(width: 48, height: 48) }
-                        .accessibilityLabel(tripIsVisible ? "Show entire route" : "Omega LocSim settings")
-                    Divider().frame(width: 30)
-                    Button {
-                        if let point = session.coordinate { followsSimulation = true; center(on: point) }
-                        else { moveCamera(to: .userLocation(fallback: .automatic)) }
-                    } label: { OmegaStatusSymbol(name: followsSimulation ? "location.fill" : "location").frame(width: 48, height: 48) }
-                        .accessibilityLabel("Recenter on simulated location")
-                }.font(.title3).omegaGlass(in: RoundedRectangle(cornerRadius: 26), interactive: true)
-                    .padding(.top, tripIsVisible ? 118 : 12).padding(.trailing, 16)
-                    .animation(panelMotion, value: tripIsVisible)
+            .overlay(alignment: .bottom) {
+                mapTools
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, mapAccessoryOffset)
+                    .opacity(verticalSizeClass != .compact && presentedHeight > mapSize.height - (tripIsVisible ? 244 : 160) ? 0 : 1)
+                    .animation(fadeMotion, value: detent == .large)
             }
         }
         .overlay(alignment: .top) {
-            if tripIsVisible {
-                playbackBanner.padding(.horizontal, 12).padding(.top, 8)
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-            }
+            ZStack {
+                if tripIsVisible {
+                    playbackBanner.dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                        .padding(.horizontal, 12).padding(.top, 8)
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                }
+            }.animation(panelMotion, value: tripIsVisible)
         }
-        .animation(panelMotion, value: tripIsVisible)
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { mapSize = $0 }
-        .sheet(isPresented: $sheetVisible) {
-            ScrollViewReader { scrollProxy in
+    }
+
+    // MARK: - Sheet presentation
+
+    private var mapSheet: some View {
+        ScrollViewReader { scrollProxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     ZStack(alignment: .topLeading) {
@@ -262,14 +437,8 @@ struct LocationSimulationView: View {
                             .accessibilityElement(children: .combine)
                             .transition(rowTransition)
                     }
-                    if (session.isActive || applyingRoute) && !tripIsVisible {
-                        HStack {
-                            if session.plannedRoute == nil { Label("Holding location", systemImage: "location.fill").font(.caption).foregroundStyle(.secondary) }
-                            Spacer()
-                            restoreButton.font(.callout)
-                        }
-                    }
-                    if let message = error ?? session.playbackError {
+
+                    if let message = error, stops.isEmpty && !editing {
                         Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.callout)
                             .transition(.opacity)
                     }
@@ -279,25 +448,25 @@ struct LocationSimulationView: View {
                     .animation(detailMotion, value: savedFeedback)
                     .animation(fadeMotion, value: error ?? session.playbackError)
             }
+            .scrollDismissesKeyboard(.interactively)
             .modifier(OmegaScrollInteraction { cancelSheetScroll() })
             .onChange(of: sheetScrollRequest) { _, request in
                 let target = sheetScrollTarget
                 sheetScrollTask?.cancel()
                 sheetScrollTask = Task { @MainActor in
-                    // Let the new trip/editor content and its detent finish replacing
-                    // the old content before positioning the sheet. A new request,
-                    // direct scroll, or dismissal cancels the pending handoff.
-                    do { try await Task.sleep(for: .milliseconds(reduceMotion ? 20 : 300)) }
-                    catch { return }
+                    // The new content is mounted on the next update. Do not wait for
+                    // the spring or override an intervening drag.
+                    await Task.yield()
                     guard !Task.isCancelled, sheetScrollRequest == request else { return }
-                    withAnimation(OmegaMotion.scroll(reduceMotion: reduceMotion)) {
+                    withAnimation(target == .top ? nil : OmegaMotion.scroll(reduceMotion: reduceMotion)) {
                         scrollProxy.scrollTo(target.rawValue, anchor: .top)
                     }
                     sheetScrollTask = nil
                 }
             }
             .onDisappear { cancelSheetScroll() }
-            }
+        }
+            .modifier(OmegaScrollEdge(hasBar: showsDraftActionBar))
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 draftActionBar
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
@@ -315,24 +484,51 @@ struct LocationSimulationView: View {
             } message: {
                 Text(simulationErrorMessage)
             }
-            .presentationDetents([compactDetent, previewDetent, .height(290), .medium, .large], selection: $detent)
+            .presentationDetents(availableDetents, selection: $detent)
             .presentationDragIndicator(.visible)
-            .presentationCornerRadius(34)
-            .presentationBackground {
-                if reduceTransparency { Color(uiColor: .systemBackground) }
-                else { Rectangle().fill(.clear).omegaGlass(in: RoundedRectangle(cornerRadius: 34)) }
+            .presentationContentInteraction(.resizes)
+            .presentationCompactAdaptation(.none)
+            .modifier(OmegaSheetMaterial())
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height.rounded()
+            } action: { height in
+                if height > 0 { presentedHeight = height }
+            }
+            .onChange(of: availableDetents, initial: true) { _, options in
+                if !options.contains(detent) { setDetent(restingDetent) }
+            }
+            .onChange(of: detent) { _, value in
+                if value != .large {
+                    searchFocused = false
+                    if query.isEmpty { searchEngaged = false }
+                }
+                if value == peekDetent { requestSheetScroll(.top) }
+            }
+            .onChange(of: sheetContentIdentity) { _, _ in
+                if sheetScrollTask == nil || sheetScrollTarget == .top { requestSheetScroll(.top) }
+            }
+            .onChange(of: searchFocused) { _, focused in
+                if focused { searchEngaged = true; setDetent(.large); mapPick = false }
+            }
+            .task(id: savedFeedback) {
+                guard let feedback = savedFeedback else { return }
+                do { try await Task.sleep(for: .seconds(2.4)) } catch { return }
+                if savedFeedback == feedback { savedFeedback = nil }
             }
             .presentationBackgroundInteraction(.enabled)
             .interactiveDismissDisabled()
             .sheet(isPresented: $setup) {
                 SettingsView(onClose: { setup = false })
             }
-            .sheet(item: $librarySection) { section in librarySheet(section) }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ShowPairingFilePicker"))) { _ in
+                if !setup { setup = true }
+            }
+            .sheet(item: $librarySection, onDismiss: finishLibraryAction) { section in librarySheet(section) }
             .sheet(isPresented: Binding(get: { dwellStopID != nil }, set: { if !$0 { dwellStopID = nil } })) { dwellSheet }
             .alert(namingRoute ? "Save Route" : customPinPlace != nil ? "Name Pinned Place" : "Rename Place", isPresented: $showsNameEditor) {
                 TextField("Name", text: $editedName)
                 Button("Cancel", role: .cancel) { clearNameEditor() }
-                Button("Save") { saveNameEdit() }
+                Button("Save") { saveNameEdit() }.disabled(editedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .fileImporter(isPresented: $filePicker, allowedContentTypes: CoordinateImportParser.supportedContentTypes) { result in
                 do {
@@ -352,56 +548,66 @@ struct LocationSimulationView: View {
                         ])
                         stops = preview!.stops; selected = nil; needsStart = false; searchTarget = nil; setDetent(previewDetent)
                         hasPresentedRoutePreview = true
-                        if let preview { loadRoadMetadata(for: preview) }
+                        if let preview { fitRouteAboveCard(preview); loadRoadMetadata(for: preview) }
                     }
                 } catch { self.error = error.localizedDescription }
             }
-        }
-        .tint(OmegaMapPalette.blue)
-        .onAppear {
-            if FileManager.default.fileExists(atPath: PairingFileStore.prepareURL().path) { startTunnelInBackground() }
-            if let route = session.plannedRoute ?? preview { loadRoadMetadata(for: route) }
-        }
-        .onChange(of: session.plannedRoute?.id) { _, _ in
-            pruneRoadMetadataRequests()
-            if let activeRoute = session.plannedRoute { loadRoadMetadata(for: activeRoute) }
-        }
-        .onChange(of: session.playbackState == .arrived) { _, arrived in
-            if arrived, let routeID = session.plannedRoute?.id { cancelRoadMetadata(for: routeID) }
-        }
-        .onChange(of: query) { _, value in
-            placeSearch.update(value, region: searchRegion)
-            if !value.isEmpty { setDetent(.large) }
-        }
-        .onChange(of: tripIsVisible) { _, visible in
-            if visible {
-                syncActiveTiming()
-                // Go, Apply Changes, and closing an edit all reveal the live trip.
-                // Reset only on that transition, never for waits or metadata updates.
-                requestSheetScroll(.top)
+
+    }
+
+    // MARK: - Map controls and search
+
+    private var mapTools: some View {
+        OmegaControlGroup(spacing: 12) {
+            HStack(alignment: .bottom, spacing: 12) {
+                if sheetContentIdentity == .browse && !isSearching {
+                    Button { beginNewRoute() } label: {
+                        Label("Build Route", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                            .font(.headline).padding(.horizontal, 4).frame(minHeight: 36)
+                    }.omegaGlassButton().foregroundStyle(.primary)
+                        .transition(panelTransition)
+                } else if mapPick {
+                    Label("Tap the map", systemImage: "mappin.and.ellipse")
+                        .font(.headline).padding(.horizontal, 18).frame(minHeight: 50)
+                        .omegaGlass(in: Capsule()).allowsHitTesting(false)
+                        .transition(panelTransition)
+                }
+                Spacer(minLength: 0)
+                VStack(spacing: 0) {
+                    if let route, searchTarget == nil {
+                        Button {
+                            followsSimulation = false
+                            fitRouteAboveCard(route)
+                        } label: {
+                            Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
+                                .frame(width: 50, height: 50)
+                        }.accessibilityLabel("Show entire route")
+                    } else {
+                        Menu {
+                            Picker("Map", selection: $mapLayer) {
+                                ForEach(OmegaMapLayer.allCases) { layer in
+                                    Label(layer.rawValue, systemImage: layer.symbol).tag(layer)
+                                }
+                            }
+                        } label: {
+                            OmegaStatusSymbol(name: mapLayer.symbol).frame(width: 50, height: 50)
+                        }.accessibilityLabel("Map style").accessibilityValue(mapLayer.rawValue)
+                    }
+                    Divider().frame(width: 32)
+                    Button {
+                        if let point = session.coordinate { followsSimulation = true; center(on: point) }
+                        else { moveCamera(to: .userLocation(fallback: .automatic)) }
+                    } label: {
+                        OmegaStatusSymbol(name: followsSimulation ? "location.fill" : "location")
+                            .frame(width: 50, height: 50)
+                    }.accessibilityLabel(session.coordinate == nil ? "Show my location" : "Follow simulated location")
+                }.font(.title3.weight(.medium)).foregroundStyle(.primary)
+                    .omegaGlass(in: Capsule(), interactive: true)
             }
+            .animation(detailMotion, value: route != nil)
+            .animation(panelMotion, value: sheetContentIdentity)
+            .animation(detailMotion, value: isSearching)
         }
-        .onChange(of: session.currentWait != nil) { _, _ in
-            if tripIsVisible, detent != .large { setDetent(compactDetent) }
-        }
-        .onReceive(session.$coordinate) { point in
-            if let point, let previous = previousAcceptedCoordinate, session.plannedRoute != nil,
-               CLLocation(latitude: previous.latitude, longitude: previous.longitude)
-                .distance(from: CLLocation(latitude: point.latitude, longitude: point.longitude)) > 0.5 {
-                let radians = Double.pi / 180
-                let a = previous.latitude * radians, b = point.latitude * radians
-                let longitude = (point.longitude - previous.longitude) * radians
-                let heading = atan2(sin(longitude) * cos(b), cos(a) * sin(b) - sin(a) * cos(b) * cos(longitude)) / radians
-                simulatedHeading = continuousHeading(heading, from: simulatedHeading)
-            }
-            previousAcceptedCoordinate = point
-            if followsSimulation, !editing, let point { center(on: point, following: true) }
-        }
-        .onChange(of: session.isActive) { _, active in
-            if !active, editing { cancelDraft() }
-        }
-        .onChange(of: setup) { _, presented in if presented { cancelSheetScroll() } }
-        .onChange(of: librarySection) { _, section in if section != nil { cancelSheetScroll() } }
     }
 
     @ViewBuilder private var sheetPrimaryContent: some View {
@@ -410,32 +616,105 @@ struct LocationSimulationView: View {
         else if let selected { placeCard(selected) }
         else {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
-                    searchField
-                    Button { setup = true } label: {
-                        Image(systemName: "person.crop.circle.fill").font(.title).frame(width: 44, height: 44)
-                    }.omegaGlass(in: Circle(), interactive: true).accessibilityLabel("Omega LocSim settings")
+                OmegaControlGroup(spacing: 8) {
+                    HStack(spacing: 12) {
+                        searchField
+                        if isSearching {
+                            Button {
+                                cancelPinSearch()
+                                setDetent(browseDetent)
+                            } label: {
+                                Image(systemName: "xmark").font(.title3.weight(.semibold)).frame(width: 46, height: 46)
+                            }.foregroundStyle(.primary).omegaGlass(in: Circle(), interactive: true)
+                                .omegaGlassIdentity("utility", in: searchGlass, reduceMotion: reduceMotion)
+                                .accessibilityLabel("Cancel search")
+                        } else {
+                            Button { setup = true } label: {
+                                Image(systemName: "gearshape.fill").font(.title3).frame(width: 46, height: 46)
+                            }.foregroundStyle(.primary).omegaGlass(in: Circle(), interactive: true)
+                                .omegaGlassIdentity("utility", in: searchGlass, reduceMotion: reduceMotion)
+                                .accessibilityLabel("Omega LocSim settings")
+                        }
+                    }.animation(detailMotion, value: isSearching)
                 }
                 if query.isEmpty {
                     if let pinTarget {
-                        HStack {
-                            Text("Choose a place for \(pinTarget.title). Search or tap the map.")
-                                .font(.callout).foregroundStyle(.secondary)
-                            Button("Cancel") { cancelPinSearch() }.frame(minHeight: 44)
-                        }.transition(.opacity)
-                    } else { pinnedPlaces.transition(.opacity) }
+                        Text("Choose a location for \(pinTarget.title).").font(.callout).foregroundStyle(.secondary)
+                        quickPlaces.transition(panelTransition)
+                    } else {
+                        if holding { holdingControls.transition(panelTransition) }
+                        pinnedPlaces.transition(panelTransition)
+                    }
                 }
             }
             .animation(detailMotion, value: pinTarget)
+            .animation(detailMotion, value: holding)
         }
     }
 
+    private var holdingControls: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "location.fill").foregroundStyle(OmegaMapPalette.accent)
+            Text("Holding location").font(.subheadline.weight(.semibold)).lineLimit(2)
+            Spacer(minLength: 4)
+            Button { concludeRoute(restoring: true) } label: {
+                Text("Restore").font(.subheadline.bold()).frame(minHeight: 32)
+            }.omegaGlassButton().accessibilityLabel("Restore Real Location")
+                .disabled(concludingActionID != nil)
+        }.padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 6)
+            .background(contentFill, in: RoundedRectangle(cornerRadius: 24))
+    }
+
+    @ViewBuilder private var quickPlaces: some View {
+        VStack(spacing: 0) {
+            if searchTarget != nil {
+                Button {
+                    if let point = session.coordinate {
+                        choose(.init(title: "Simulated Location", coordinate: point))
+                    } else { currentLocation.request() }
+                } label: {
+                    HStack {
+                        searchRow(title: session.coordinate == nil ? "My Location" : "Simulated Location",
+                                  subtitle: "", symbol: "location.fill")
+                        if currentLocation.locating { ProgressView() }
+                    }
+                }.disabled(currentLocation.locating)
+                if let message = currentLocation.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+                Divider().padding(.leading, 48)
+            }
+            Button {
+                searchFocused = false
+                mapPick = true
+                setDetent(peekDetent)
+            } label: { searchRow(title: "Choose on Map", subtitle: "", symbol: "mappin.and.ellipse") }
+            ForEach(library.pins) { pin in
+                Divider().padding(.leading, 48)
+                Button { choose(pin.simulationStop, subtitle: pinSubtitle(pin)) } label: {
+                    searchRow(title: pin.name, subtitle: pinSubtitle(pin), symbol: pin.kind.symbol)
+                }
+            }
+            ForEach(library.bookmarks) { place in
+                Divider().padding(.leading, 48)
+                Button { choose(.init(title: place.name, coordinate: place.coordinate)) } label: {
+                    searchRow(title: place.name, subtitle: "Saved Place", symbol: "bookmark.fill")
+                }
+            }
+            ForEach(library.recents.filter { $0.kind == .place }.prefix(5)) { recent in
+                if let place = recent.place {
+                    Divider().padding(.leading, 48)
+                    Button { choose(place) } label: { searchRow(title: recent.title, subtitle: "Recent", symbol: "clock") }
+                }
+            }
+        }.padding(.horizontal, 14).background(contentFill, in: RoundedRectangle(cornerRadius: 24))
+            .buttonStyle(OmegaQuietButtonStyle())
+    }
+
     private var pinnedPlaces: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 12) {
                 sectionHeading("Places") { openLibrary(.places) }
                 ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 16) {
+                    HStack(alignment: .top, spacing: 12) {
                         ForEach([OmegaPinKind.home, .work, .school]) { kind in
                             pinButton(kind: kind, pin: library.pin(kind))
                         }
@@ -444,12 +723,9 @@ struct LocationSimulationView: View {
                         }
                         Button { beginPinSearch(.custom) } label: {
                             VStack(spacing: 8) {
-                                Image(systemName: "plus").font(.largeTitle.weight(.medium))
-                                    .frame(width: 76, height: 76)
-                                    .background(OmegaMapPalette.blue.opacity(0.12), in: Circle())
-                                Text("Add").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                                Text("Place").font(.caption).foregroundStyle(.secondary)
-                            }.frame(width: 80)
+                                OmegaPlaceGlyph(symbol: "plus", color: OmegaMapPalette.accent, size: 78, filled: false)
+                                Text("Add").font(.body.weight(.semibold)).foregroundStyle(.primary)
+                            }.frame(width: dynamicTypeSize.isAccessibilitySize ? 124 : 86)
                         }.buttonStyle(OmegaQuietButtonStyle()).accessibilityLabel("Add pinned place")
                     }.padding(.vertical, 2)
                 }.scrollIndicators(.hidden)
@@ -475,7 +751,7 @@ struct LocationSimulationView: View {
                             Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
                                 .font(.title).frame(width: 52, height: 60)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("Build a Route").font(.headline).foregroundStyle(.primary)
+                                Text("Build Route").font(.headline).foregroundStyle(.primary)
                                 Text("Keep your regular trips in one place.").font(.subheadline).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 0)
@@ -489,17 +765,19 @@ struct LocationSimulationView: View {
                     }
                 }
             }
-        }.padding(.top, 6)
+        }
             .animation(detailMotion, value: library.pins.map(\.id))
             .animation(detailMotion, value: library.recents.map(\.id))
             .animation(detailMotion, value: library.savedRoutes.map(\.id))
     }
 
+    // MARK: - Places, Recents and Saved Routes
+
     private func sectionHeading(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 7) {
                 Text(title).font(.title2.bold()).foregroundStyle(.primary)
-                Image(systemName: "chevron.right").font(.body.weight(.semibold)).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right").font(.headline).foregroundStyle(.tertiary)
                 Spacer()
             }.frame(minHeight: 44).contentShape(Rectangle())
         }.buttonStyle(OmegaQuietButtonStyle()).accessibilityLabel("Show all \(title.lowercased())")
@@ -517,23 +795,32 @@ struct LocationSimulationView: View {
     }
 
     private func pinButton(kind: OmegaPinKind, pin: OmegaPinnedPlace?) -> some View {
-        let tint: Color = kind == .home ? OmegaMapPalette.blue : kind == .custom ? .purple : .brown
+        let tint = kind.color
         return Button {
-            if let pin { choose(.init(title: pin.name, coordinate: pin.coordinate)) }
+            if let pin { choose(pin.simulationStop, subtitle: pinSubtitle(pin)) }
             else { beginPinSearch(kind) }
         } label: {
             VStack(spacing: 8) {
-                Image(systemName: kind.symbol).font(.largeTitle.weight(.semibold))
-                    .foregroundStyle(pin == nil ? tint : .white)
-                    .frame(width: 76, height: 76)
-                    .background(pin == nil ? tint.opacity(0.12) : tint, in: Circle())
-                Text(pin?.name ?? kind.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                OmegaPlaceGlyph(symbol: kind.symbol, color: tint, size: 78, filled: pin != nil)
+                    .animation(detailMotion, value: pin != nil)
+                Text(pin?.name ?? kind.title).font(.body.weight(.semibold)).foregroundStyle(.primary)
                     .lineLimit(2).multilineTextAlignment(.center)
-                Text(pin.map { proximity(to: $0.coordinate) } ?? "Set Up")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }.frame(width: dynamicTypeSize.isAccessibilitySize ? 124 : 80).contentShape(Rectangle())
+                Group {
+                    if let pin {
+                        if session.coordinate != nil {
+                            Text(proximity(to: pin.coordinate))
+                        } else if pin.name != pin.placeName {
+                            ViewThatFits(in: .horizontal) {
+                                Text(pin.placeName).fixedSize(horizontal: true, vertical: false)
+                                Text(pin.placeName).font(.caption).fixedSize(horizontal: true, vertical: false)
+                                Text("Pinned")
+                            }
+                        } else { Text("Pinned") }
+                    } else { Text("Set Up") }
+                }.font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }.frame(width: dynamicTypeSize.isAccessibilitySize ? 124 : 86).contentShape(Rectangle())
         }.buttonStyle(OmegaQuietButtonStyle())
-            .accessibilityLabel(pin.map { "\($0.name), \($0.placeName)" } ?? "Add \(kind.title)")
+            .accessibilityLabel(pin.map { "\($0.name), \(pinSubtitle($0))" } ?? "Add \(kind.title)")
             .contextMenu {
                 if let pin {
                     Button { beginPinSearch(kind, replacing: pin.id) } label: { Label("Change Location", systemImage: "magnifyingglass") }
@@ -541,6 +828,11 @@ struct LocationSimulationView: View {
                     Button(role: .destructive) { library.removePin(pin.id) } label: { Label("Remove Pin", systemImage: "pin.slash") }
                 }
             }
+    }
+
+    private func pinSubtitle(_ pin: OmegaPinnedPlace) -> String {
+        guard pin.placeName.isEmpty || pin.placeName == pin.name else { return pin.placeName }
+        return String(format: "%.5f, %.5f", pin.latitude, pin.longitude)
     }
 
     private func proximity(to point: CLLocationCoordinate2D) -> String {
@@ -568,7 +860,13 @@ struct LocationSimulationView: View {
                 if recent.kind == .route {
                     Button { nameRoute(recent.simulationStops, name: recent.title) } label: { Label("Save Route", systemImage: "bookmark") }
                 } else if let place = recent.place {
-                    Button { library.saveBookmark(place); savedFeedback = "Place saved" } label: { Label("Save Place", systemImage: "bookmark") }
+                    if let saved = bookmark(for: place) {
+                        Button(role: .destructive) { library.removeBookmark(saved.id); savedFeedback = "Removed from Saved Places" } label: {
+                            Label("Remove from Saved Places", systemImage: "bookmark.slash")
+                        }
+                    } else {
+                        Button { library.saveBookmark(place); savedFeedback = "Place saved" } label: { Label("Save Place", systemImage: "bookmark") }
+                    }
                 }
                 Button(role: .destructive) { library.removeRecent(recent.id) } label: { Label("Remove from Recents", systemImage: "trash") }
             } label: { Image(systemName: "ellipsis").font(.headline).frame(width: 44, height: 44) }
@@ -577,28 +875,37 @@ struct LocationSimulationView: View {
     }
 
     private func savedRouteCard(_ saved: OmegaSavedRoute) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
-                    .font(.largeTitle).foregroundStyle(OmegaMapPalette.blue).accessibilityHidden(true)
-                Spacer()
-                Menu {
-                    Button { loadRoute(saved.simulationStops) } label: { Label("Build Route", systemImage: "point.topleft.down.to.point.bottomright.curvepath") }
-                    Button { nameRoute(saved.simulationStops, name: saved.name, replacing: saved.id) } label: { Label("Rename", systemImage: "pencil") }
-                    Button(role: .destructive) { library.removeSavedRoute(saved.id) } label: { Label("Delete Route", systemImage: "trash") }
-                } label: { Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44) }
-                    .accessibilityLabel("Options for \(saved.name)")
-            }
-            Button { loadRoute(saved.simulationStops) } label: {
+        Button { loadRoute(saved.simulationStops) } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                OmegaRouteDrawing(stops: saved.stops).frame(height: 92)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(saved.name).font(.headline).foregroundStyle(.primary).lineLimit(2)
                     Text(saved.subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                }.frame(maxWidth: .infinity, minHeight: 54, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(OmegaQuietButtonStyle()).accessibilityLabel("Build route, \(saved.name), \(saved.subtitle)")
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(contentFill, in: RoundedRectangle(cornerRadius: 24))
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            }.multilineTextAlignment(.leading).background(contentFill)
+                .clipShape(RoundedRectangle(cornerRadius: 23)).contentShape(Rectangle())
+        }.buttonStyle(OmegaQuietButtonStyle()).accessibilityLabel("Build route, \(saved.name), \(saved.subtitle)")
+            .overlay(alignment: .topTrailing) {
+                Menu {
+                    Button { loadRoute(saved.simulationStops) } label: { Label("Build Route", systemImage: "car.fill") }
+                    Button { nameRoute(saved.simulationStops, name: saved.name, replacing: saved.id) } label: { Label("Rename", systemImage: "pencil") }
+                    Button(role: .destructive) { library.removeSavedRoute(saved.id) } label: { Label("Delete Route", systemImage: "trash") }
+                } label: {
+                    Image(systemName: "ellipsis").font(.headline).foregroundStyle(.white).frame(width: 32, height: 32)
+                        .background(.black.opacity(0.48), in: Circle()).frame(width: 44, height: 44)
+                }.accessibilityLabel("Options for \(saved.name)").padding(3)
+            }
     }
 
+    private func afterLibraryDismissal(_ action: @escaping () -> Void) {
+        if librarySection == nil { action() }
+        else { pendingLibraryAction = action; librarySection = nil }
+    }
+    private func finishLibraryAction() {
+        let action = pendingLibraryAction
+        pendingLibraryAction = nil
+        action?()
+    }
     private func openLibrary(_ section: LibrarySection) { librarySection = section }
     private func openRecent(_ recent: OmegaRecentActivity) {
         librarySection = nil
@@ -612,16 +919,15 @@ struct LocationSimulationView: View {
     }
     private func beginNewRoute() {
         guard session.plannedRoute == nil else { return }
-        cancelDraft(); librarySection = nil; selected = nil; needsStart = true
-        beginStopSearch(.startingLocation)
+        cancelDraft()
+        selected = nil
+        needsStart = true
+        afterLibraryDismissal { beginStopSearch(.startingLocation) }
     }
     private func nameRoute(_ values: [SimulationStop], name: String? = nil, replacing id: UUID? = nil) {
         routeToSave = values; renamingRouteID = id; editedName = name ?? values.last?.title ?? "Route"
         namingRoute = true
-        if librarySection != nil {
-            librarySection = nil
-            Task { try? await Task.sleep(for: .milliseconds(350)); showsNameEditor = true }
-        } else { showsNameEditor = true }
+        afterLibraryDismissal { showsNameEditor = true }
     }
 
     private func librarySheet(_ section: LibrarySection) -> some View {
@@ -635,20 +941,20 @@ struct LocationSimulationView: View {
                                     Label {
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(pin.name).font(.headline)
-                                            Text(pin.placeName).font(.subheadline).foregroundStyle(.secondary)
+                                            Text(pinSubtitle(pin)).font(.subheadline).foregroundStyle(.secondary)
                                         }
                                     } icon: { Image(systemName: pin.kind.symbol).foregroundStyle(OmegaMapPalette.blue) }
                                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 }.foregroundStyle(.primary)
                                 Menu {
-                                    Button { librarySection = nil; beginPinSearch(pin.kind, replacing: pin.id) } label: { Label("Change Location", systemImage: "magnifyingglass") }
+                                    Button { afterLibraryDismissal { beginPinSearch(pin.kind, replacing: pin.id) } } label: { Label("Change Location", systemImage: "magnifyingglass") }
                                     Button { beginRename(pin: pin) } label: { Label("Rename", systemImage: "pencil") }
                                     Button(role: .destructive) { library.removePin(pin.id) } label: { Label("Remove Pin", systemImage: "pin.slash") }
                                 } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
                                     .accessibilityLabel("Options for \(pin.name)")
                             }
                         }
-                        Button { librarySection = nil; beginPinSearch(.custom) } label: { Label("Add Place", systemImage: "plus") }
+                        Button { afterLibraryDismissal { beginPinSearch(.custom) } } label: { Label("Add Place", systemImage: "plus") }
                     }
                     Section("Saved Places") {
                         if library.bookmarks.isEmpty { Text("Save a place from its place card.").foregroundStyle(.secondary) }
@@ -662,7 +968,7 @@ struct LocationSimulationView: View {
                             }
                         }.onDelete(perform: library.removeBookmarks)
                     }
-                    Section { Button { librarySection = nil; filePicker = true } label: { Label("Import Coordinates", systemImage: "square.and.arrow.down") } }
+                    Section { Button { afterLibraryDismissal { filePicker = true } } label: { Label("Import Coordinates", systemImage: "square.and.arrow.down") } }
                 } else if section == .recents {
                     if library.recents.isEmpty { Text("Recent routes and simulated places will appear here.").foregroundStyle(.secondary) }
                     ForEach(library.recents) { recent in recentRow(recent) }
@@ -680,16 +986,20 @@ struct LocationSimulationView: View {
         }
     }
 
+    // MARK: - Route options
+
     private func routeOptions(active: Bool) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            Divider().padding(.top, 12)
+            Divider().padding(.bottom, -12)
             HStack {
                 Text("Route Options").font(.title2.bold())
                 Spacer()
                 Image(systemName: "slider.horizontal.3").foregroundStyle(.secondary)
-            }.id("route-options").accessibilityAddTraits(.isHeader)
+            }.padding(.top, 16).id(SheetScrollTarget.options.rawValue).accessibilityAddTraits(.isHeader)
+                .opacity(active && detent != .large && verticalSizeClass != .compact ? 0 : 1)
+                .animation(fadeMotion, value: detent == .large)
             VStack(alignment: .leading, spacing: 14) {
-                Text(active ? "Arrival Time" : "Schedule").font(.headline)
+                Text(active || editing ? "Arrival Time" : "Schedule").font(.headline)
                 Picker("Schedule", selection: Binding(get: {
                     arriveBy ? 2 : leaveLater ? 1 : 0
                 }, set: { value in
@@ -697,21 +1007,31 @@ struct LocationSimulationView: View {
                     if departureDate < .now { departureDate = .now.addingTimeInterval(3600) }
                     if arrivalDate < .now { arrivalDate = .now.addingTimeInterval(max(3600, session.remainingDuration)) }
                 })) {
-                    Text(active ? "No Arrival Target" : "Leave Now").tag(0)
+                    Text(active || editing ? "No Arrival Target" : "Leave Now").tag(0)
                     if !editing && !active { Text("Leave Later").tag(1) }
                     Text("Arrive By").tag(2)
-                }.pickerStyle(.menu).frame(minHeight: 44)
+                }.modifier(OmegaSchedulePicker())
                 if leaveLater && !editing && !active {
                     scheduleDatePicker("Departure", selection: $departureDate)
-                    Text("Start the route to hold at its starting location. Leave Now skips the departure wait.")
+                    Text("Schedule holds the starting point until departure. Tap Leave Now to start early.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if arriveBy {
                     scheduleDatePicker("Arrival", selection: $arrivalDate)
-                    Text("Omega skips only the red lights it needs to and adjusts simulated speed to meet this time. Stop stays remain part of your trip.")
+                    Text("Omega can shorten the drive by turning red lights green and adjusting speed. Scheduled stops stay in the plan.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if session.playbackState == .paused && (editing || active) {
                         Text("Your route stays paused until you resume. Pauses or a lost connection can prevent an on-time arrival.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if active && !arrivalDraftHasChanges, let adjustment = session.arrivalAdjustment {
+                    if let warning = adjustment.warning {
+                        Label(warning, systemImage: "exclamationmark.triangle")
+                            .font(.footnote).fixedSize(horizontal: false, vertical: true)
+                    } else if adjustment.skippedTrafficLightCount > 0 || adjustment.speedMultiplier > 1.01 {
+                        let count = adjustment.skippedTrafficLightCount
+                        Text(count > 0 ? "Pace adjusted · \(count) \(count == 1 ? "light" : "lights") made green" : "Pace adjusted")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -724,36 +1044,42 @@ struct LocationSimulationView: View {
                 }
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .background(contentFill, in: RoundedRectangle(cornerRadius: 24))
+            speedControl.id(SheetScrollTarget.speed.rawValue)
             VStack(alignment: .leading, spacing: 14) {
-                Text("Roads & Traffic Lights").font(.headline)
-                Toggle("Mapped Road Details", isOn: $roadMetadataAllowed)
-                    .onChange(of: roadMetadataAllowed) { _, _ in
-                        refreshTrafficPlanIfNeeded()
-                        if tripIsVisible, detent != .large { setDetent(compactDetent) }
-                    }
-                if roadMetadataAllowed {
-                    Toggle("Traffic Lights", isOn: $mappedTrafficLights)
-                        .onChange(of: mappedTrafficLights) { _, _ in refreshTrafficPlanIfNeeded() }
-                }
-                if roadMetadataAllowed && mappedTrafficLights {
-                    routeOptionValue("Red-light probability", value: "\(Int((redLightProbability * 100).rounded()))%")
-                    Slider(value: $redLightProbability, in: 0...1, step: 0.01) { changing in
-                        if !changing { refreshTrafficPlanIfNeeded() }
-                    }.accessibilityLabel("Red-light probability")
+                Toggle("Traffic Lights", isOn: $mappedTrafficLights)
+                    .font(.headline).tint(OmegaMapPalette.blue)
+                if mappedTrafficLights {
+                    routeOptionValue("Chance of red", value: "\(Int((redLightProbability * 100).rounded()))%")
+                    Slider(value: $redLightProbability, in: 0...1, step: 0.01)
+                        .accessibilityLabel("Red-light probability")
                         .accessibilityValue("\(Int((redLightProbability * 100).rounded())) percent")
-                    Text("Each simulated red light adds 5–90 seconds to your ETA. You can skip a light while waiting.")
+                    Text("Each red adds 5–90 seconds to your ETA. You can skip the wait during playback.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Text("Route coordinates are sent to OpenStreetMap road-data services. Missing limits use road-type estimates. Light colors are simulated.")
+                Divider()
+                Toggle("Online Road Details", isOn: $roadMetadataAllowed)
+                    .tint(OmegaMapPalette.blue)
+                Text(roadMetadataAllowed
+                     ? "Omega sends coordinates for sections with limited coverage to Overpass. Arizona roads are included on this device."
+                     : "Arizona speed limits and lights work offline. Online lookup sends coordinates for sections with limited coverage to Overpass.")
                     .font(.footnote).foregroundStyle(.secondary)
                 metadataStatus
+                Link("© OpenStreetMap contributors", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                    .font(.footnote).frame(minHeight: 44)
             }.padding(16).background(contentFill, in: RoundedRectangle(cornerRadius: 24))
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Speed").font(.headline)
-                speedControl
+                .id(SheetScrollTarget.roads.rawValue)
+            if active {
+                HStack {
+                    Button { if let route = session.plannedRoute { nameRoute(route.stops) } } label: {
+                        Label("Save Route", systemImage: "bookmark").frame(minHeight: 34)
+                    }.omegaGlassButton()
+                    Spacer()
+                    Button { setup = true } label: {
+                        Image(systemName: "gearshape.fill").frame(width: 44, height: 44)
+                    }.foregroundStyle(.primary).omegaGlass(in: Circle(), interactive: true).accessibilityLabel("Settings")
+                }
+                restoreButton
             }
-            Label("Set a stay duration from each stop’s options. The destination holds until you end or restore the route.", systemImage: "mappin.and.ellipse")
-                .font(.footnote).foregroundStyle(.secondary).padding(.bottom, 12)
         }.padding(.top, 8)
             .animation(detailMotion, value: leaveLater)
             .animation(detailMotion, value: arriveBy)
@@ -820,18 +1146,16 @@ struct LocationSimulationView: View {
     }
 
     private func beginPinSearch(_ kind: OmegaPinKind, replacing id: UUID? = nil) {
+        cancelStopSearch()
         pinTarget = kind; replacingPinID = id; selected = nil
-        cancelStopSearch(); setDetent(.large); searchFocused = true
+        setDetent(.large); searchFocused = true
     }
     private func cancelPinSearch() {
         pinTarget = nil; replacingPinID = nil; cancelStopSearch()
     }
     private func beginRename(pin: OmegaPinnedPlace? = nil, bookmark: LocationBookmark? = nil) {
         renamingPin = pin; renamingBookmark = bookmark; editedName = pin?.name ?? bookmark?.name ?? ""
-        if librarySection != nil {
-            librarySection = nil
-            Task { try? await Task.sleep(for: .milliseconds(350)); showsNameEditor = true }
-        } else { showsNameEditor = true }
+        afterLibraryDismissal { showsNameEditor = true }
     }
     private func clearNameEditor() {
         renamingPin = nil; renamingBookmark = nil; customPinPlace = nil; editedName = ""
@@ -853,27 +1177,53 @@ struct LocationSimulationView: View {
         dwellStopID = nil
     }
 
+    private var inlineCoordinate: CLLocationCoordinate2D? {
+        // Accept a single, explicit pair. Never mistake an address for coordinates.
+        let parts = query.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let lat = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+              let lon = Double(parts[1].trimmingCharacters(in: .whitespaces)) else { return nil }
+        let point = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        return CLLocationCoordinate2DIsValid(point) ? point : nil
+    }
+
     private var searchField: some View {
         HStack {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            Image(systemName: "magnifyingglass").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
             TextField(searchPrompt, text: $query)
-                .submitLabel(.search).autocorrectionDisabled().focused($searchFocused)
+                .font(.title3.weight(.semibold)).submitLabel(.search).autocorrectionDisabled().focused($searchFocused)
                 .accessibilityLabel(searchPrompt)
-                .onSubmit { Task { await placeSearch.submit() } }
+                .onSubmit {
+                    if let inlineCoordinate { choose(.init(title: "Dropped Pin", coordinate: inlineCoordinate)) }
+                    else { Task { await placeSearch.submit() } }
+                }
             if !query.isEmpty {
                 Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(minWidth: 44, minHeight: 44) }
                     .accessibilityLabel("Clear search")
                     .transition(.opacity)
             }
-        }.frame(minHeight: 44).padding(.horizontal, 13).padding(.vertical, 3)
+        }.frame(minHeight: 48).padding(.horizontal, 16).padding(.vertical, 2)
             .omegaGlass(in: Capsule(), interactive: true)
+            .contentShape(Capsule())
+            .simultaneousGesture(TapGesture().onEnded { searchEngaged = true; searchFocused = true; setDetent(.large) })
             .animation(fadeMotion, value: query.isEmpty)
     }
     private var searchResults: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
+            if let inlineCoordinate {
+                Button { choose(.init(title: "Dropped Pin", coordinate: inlineCoordinate)) } label: {
+                    searchRow(title: "Dropped Pin", subtitle: query, symbol: "mappin.and.ellipse")
+                }
+            }
+            ForEach(library.bookmarks.filter { $0.name.localizedCaseInsensitiveContains(query) }) { place in
+                Button { choose(.init(title: place.name, coordinate: place.coordinate)) } label: {
+                    searchRow(title: place.name, subtitle: "Saved Place", symbol: "bookmark.fill")
+                }
+                Divider().padding(.leading, 48)
+            }
             ForEach(library.pins.filter { $0.name.localizedCaseInsensitiveContains(query) || $0.placeName.localizedCaseInsensitiveContains(query) }) { pin in
                 Button { choose(.init(title: pin.name, coordinate: pin.coordinate)) } label: {
-                    searchRow(title: pin.name, subtitle: pin.placeName, symbol: pin.kind.symbol)
+                    searchRow(title: pin.name, subtitle: pinSubtitle(pin), symbol: pin.kind.symbol)
                 }
                 Divider().padding(.leading, 48)
             }
@@ -882,7 +1232,7 @@ struct LocationSimulationView: View {
                 Button {
                     Task {
                         if let item = await placeSearch.resolve(suggestion) {
-                            choose(.init(title: item.name ?? suggestion.title, coordinate: item.placemark.coordinate))
+                            choose(.init(title: item.name ?? suggestion.title, coordinate: item.placemark.coordinate), subtitle: suggestion.subtitle)
                         }
                     }
                 } label: { searchRow(title: suggestion.title, subtitle: suggestion.subtitle, symbol: "magnifyingglass") }
@@ -892,7 +1242,7 @@ struct LocationSimulationView: View {
             }
             ForEach(identifiedSearchResults) { entry in
                 let item = entry.item
-                Button { choose(.init(title: item.name ?? "Place", coordinate: item.placemark.coordinate)) } label: {
+                Button { choose(.init(title: item.name ?? "Place", coordinate: item.placemark.coordinate), subtitle: item.placemark.locality) } label: {
                     searchRow(title: item.name ?? "Place", subtitle: item.placemark.title ?? "", symbol: "mappin")
                 }
                 .transition(.opacity)
@@ -958,12 +1308,12 @@ struct LocationSimulationView: View {
                 if session.isActive || applyingRoute { restoreButton }
             } label: {
                 Image(systemName: "ellipsis").font(.system(size: 20, weight: .semibold)).frame(width: 44, height: 44)
-            }.omegaGlass(in: Circle(), interactive: true).accessibilityLabel("Location options")
+            }.foregroundStyle(.primary).omegaGlass(in: Circle(), interactive: true).accessibilityLabel("Location options")
             VStack(spacing: 3) {
-                Text(title).font(.title3.bold()).multilineTextAlignment(.center)
+                Text(title).font(.title2.bold()).multilineTextAlignment(.center).accessibilityAddTraits(.isHeader)
                     .contentTransition(.opacity)
                     .animation(fadeMotion, value: title)
-                if let subtitle { Text(subtitle).font(.subheadline.weight(.medium)).foregroundStyle(.secondary) }
+                if let subtitle { Text(subtitle).font(.subheadline.weight(.medium)).foregroundStyle(.secondary).multilineTextAlignment(.center).lineLimit(2) }
             }.frame(maxWidth: .infinity)
             Button(action: close) {
                 Image(systemName: "xmark").font(.system(size: 20, weight: .semibold)).frame(width: 44, height: 44)
@@ -978,13 +1328,15 @@ struct LocationSimulationView: View {
     }
     private func placeCard(_ place: SimulationStop) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            cardHeader(place.title, subtitle: "Selected place") { selected = nil }
+            cardHeader(place.title, subtitle: selectedSubtitle?.isEmpty == false ? selectedSubtitle : proximityCaption(place)) {
+                selected = nil; selectedSubtitle = nil; savedFeedback = nil; setDetent(browseDetent)
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) { placeActions(place) }
                 VStack(spacing: 10) { placeActions(place) }
             }
             HStack(spacing: 14) {
-                Image(systemName: "mappin.circle.fill").font(.title).foregroundStyle(.red)
+                OmegaPlaceGlyph(symbol: "mappin", color: .pink)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Coordinates").font(.caption).foregroundStyle(.secondary)
                     Text(String(format: "%.5f, %.5f", place.coordinate.latitude, place.coordinate.longitude))
@@ -992,7 +1344,13 @@ struct LocationSimulationView: View {
                 }
                 Spacer()
                 Menu {
-                    Button { library.saveBookmark(place); savedFeedback = "Place saved" } label: { Label("Save Place", systemImage: "bookmark") }
+                    if let saved = bookmark(for: place) {
+                        Button(role: .destructive) { library.removeBookmark(saved.id); savedFeedback = "Removed from Saved Places" } label: {
+                            Label("Remove from Saved Places", systemImage: "bookmark.slash")
+                        }
+                    } else {
+                        Button { library.saveBookmark(place); savedFeedback = "Place saved" } label: { Label("Save Place", systemImage: "bookmark") }
+                    }
                     ForEach(OmegaPinKind.allCases.filter { $0 != .custom }) { kind in
                         Button { library.savePin(kind: kind, place: place) } label: { Label("Pin as \(kind.title)", systemImage: kind.symbol) }
                     }
@@ -1000,37 +1358,65 @@ struct LocationSimulationView: View {
                         customPinPlace = place; editedName = place.title; showsNameEditor = true
                     } label: { Label("Add Custom Pin", systemImage: "mappin.and.ellipse") }
                 } label: {
-                    OmegaStatusSymbol(name: library.bookmarks.contains { abs($0.latitude - place.coordinate.latitude) < 0.000001 && abs($0.longitude - place.coordinate.longitude) < 0.000001 } ? "bookmark.fill" : "bookmark")
+                    OmegaStatusSymbol(name: bookmark(for: place) != nil ? "bookmark.fill" : "bookmark")
                         .font(.title3).frame(width: 44, height: 44)
                 }.accessibilityLabel("Save or pin place")
-            }.padding(12).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 22))
+            }.padding(.horizontal, 14).padding(.vertical, 9).background(contentFill, in: RoundedRectangle(cornerRadius: 22))
+            if holding { holdingControls.transition(panelTransition) }
         }
     }
+    private func bookmark(for place: SimulationStop) -> LocationBookmark? {
+        library.bookmarks.first { abs($0.latitude - place.coordinate.latitude) < 0.000001 && abs($0.longitude - place.coordinate.longitude) < 0.000001 }
+    }
+    private func proximityCaption(_ place: SimulationStop) -> String? {
+        if session.coordinate != nil { return proximity(to: place.coordinate) }
+        return place.title == "Dropped Pin" ? "Marked Location" : nil
+    }
+
     @ViewBuilder private func placeActions(_ place: SimulationStop) -> some View {
         Button { directions(to: place) } label: {
             VStack(spacing: 4) { Image(systemName: "car.fill"); Text("Build Route").fontWeight(.semibold) }
                 .frame(maxWidth: .infinity, minHeight: 56)
-        }.omegaGlassButton(prominent: true)
+        }.omegaGlassButton(prominent: true).disabled(isSettingLocation)
         Button {
+            guard !isSettingLocation else { return }
+            isSettingLocation = true
             Task {
+                defer { isSettingLocation = false }
                 if await session.setStationary(place.coordinate) {
                     library.recordSpot(place)
-                    savedFeedback = "Location set · saved to Recents"
+                    savedFeedback = nil; followsSimulation = true; center(on: place.coordinate)
                 }
             }
         } label: {
-            VStack(spacing: 4) { Image(systemName: "location.fill"); Text("Set Location").fontWeight(.semibold) }
+            VStack(spacing: 4) {
+                if isSettingLocation { ProgressView().controlSize(.small) }
+                else { Image(systemName: "location.fill") }
+                Text(isSettingLocation ? "Setting…" : "Set Location").fontWeight(.semibold)
+            }.foregroundStyle(Color.primary)
                 .frame(maxWidth: .infinity, minHeight: 56)
-        }.omegaGlassButton().disabled(session.isSendingLocation)
+        }.omegaGlassButton().disabled(session.isSendingLocation || isSettingLocation || concludingActionID != nil)
             .accessibilityLabel("Set Spoofed Location")
     }
+
+    // MARK: - Route editor and departure controls
+
     private var routeEditor: some View {
         VStack(alignment: .leading, spacing: 14) {
             cardHeader(routeEditorTitle) {
-                if searchTarget != nil { cancelStopSearch() }
+                if searchTarget != nil {
+                    cancelStopSearch()
+                    if stops.isEmpty && !editing { cancelDraft(); setDetent(browseDetent) }
+                    else { setDetent(previewDetent) }
+                }
                 else {
                     let wasEditing = editing
-                    cancelDraft(); setDetent(session.plannedRoute == nil ? .height(290) : compactDetent)
+                    cancelDraft(); setDetent(session.plannedRoute == nil ? browseDetent : compactDetent)
+                    if wasEditing {
+                        followsSimulation = followedBeforeEditing
+                        if followsSimulation, let point = session.coordinate { center(on: point) }
+                        else if let cameraBeforeEditing { moveCamera(to: cameraBeforeEditing) }
+                    }
                     if wasEditing, let activeRoute = session.plannedRoute { loadRoadMetadata(for: activeRoute) }
                 }
             }
@@ -1050,24 +1436,14 @@ struct LocationSimulationView: View {
             }
             if searchTarget != nil {
                 searchField.disabled(applyingRoute)
-                Text("Search for a place or tap the map.").font(.callout).foregroundStyle(.secondary)
-                if query.isEmpty {
-                    ForEach(library.pins) { pin in
-                        Button { choose(.init(title: pin.name, coordinate: pin.coordinate)) } label: {
-                            searchRow(title: pin.name, subtitle: pin.placeName, symbol: pin.kind.symbol)
-                        }.buttonStyle(OmegaQuietButtonStyle())
-                    }
-                }
+                if query.isEmpty { quickPlaces }
             } else {
-                Group {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        VStack(alignment: .leading, spacing: 8) { routeMode; routeSpeedButton }
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 12)
-                    } else {
-                        HStack { routeMode; Spacer(); routeSpeedButton }
-                    }
-                }.padding(.horizontal, 12)
-                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 22))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { scheduleShortcut; Spacer(minLength: 0); routeSpeedButton }
+                    VStack(alignment: .leading, spacing: 4) { scheduleShortcut; routeSpeedButton }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(OmegaMapPalette.accent)
                 VStack(spacing: 0) {
                     if needsStart {
                         Button { beginStopSearch(.startingLocation) } label: {
@@ -1084,12 +1460,12 @@ struct LocationSimulationView: View {
                     Button { beginStopSearch(.addStop) } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "plus.circle.fill").font(.title2)
-                            Text("Add Stop").fontWeight(.semibold)
+                            Text(stops.count == 1 && !needsStart ? "Add Destination" : "Add Stop").fontWeight(.semibold)
                             Spacer()
                         }.frame(minHeight: 48)
                     }
-                }.padding(.horizontal, 14).padding(.vertical, 5)
-                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 24))
+                }.padding(.horizontal, 14).padding(.vertical, 3)
+                    .background(contentFill, in: RoundedRectangle(cornerRadius: 24))
                     .disabled(applyingRoute)
                     .animation(detailMotion, value: stops.map(\.id))
                 if let removedStop {
@@ -1099,17 +1475,8 @@ struct LocationSimulationView: View {
                         Button("Undo") { undoRemoveStop() }.font(.footnote.weight(.semibold)).frame(minHeight: 44)
                     }.transition(.opacity)
                 }
-                Button { openTiming(forActiveRoute: false) } label: {
-                    HStack {
-                        Label(timingLabel, systemImage: "clock")
-                        Spacer()
-                        Text("Options").foregroundStyle(.secondary)
-                        Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-                    }.font(.subheadline).frame(minHeight: 44)
-                }.foregroundStyle(.primary)
                 if let preview {
-                    previewSummary(preview)
-                        .transition(.opacity)
+                    compactMetadataStatus(for: preview).transition(.opacity)
                 } else if loading {
                     HStack { ProgressView(); Text("Finding route…") }.frame(maxWidth: .infinity, minHeight: 64)
                         .transition(.opacity)
@@ -1118,6 +1485,7 @@ struct LocationSimulationView: View {
                 } else if stops.count < 2 {
                     Text("Add a destination to see your route.").font(.callout).foregroundStyle(.secondary)
                 } else if error != nil {
+                    if let error { Label(error, systemImage: "exclamationmark.triangle").font(.callout) }
                     Button("Try Again") { calculate() }.omegaGlassButton().controlSize(.large)
                 }
                 routeOptions(active: false).disabled(applyingRoute)
@@ -1128,39 +1496,23 @@ struct LocationSimulationView: View {
         .animation(fadeMotion, value: preview != nil)
         .animation(fadeMotion, value: loading)
     }
-    private var routeMode: some View {
-        Label {
-            Text("Driving").font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-        } icon: {
-            Image(systemName: "car.fill").font(.system(size: 20, weight: .semibold)).accessibilityHidden(true)
-        }
+    private var scheduleShortcut: some View {
+        Button { openTiming(forActiveRoute: false) } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "clock")
+                Text(editing && !arriveBy ? "Arrival Time" : timingLabel)
+                Image(systemName: "chevron.down").font(.caption.bold())
+            }.frame(minHeight: 44).fixedSize(horizontal: true, vertical: false)
+        }.accessibilityHint("Opens scheduling options")
     }
     private var routeSpeedButton: some View {
         Button { toggleSpeed() } label: {
-            Label {
-                Text(speedLabel).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: "speedometer").font(.system(size: 20, weight: .semibold)).accessibilityHidden(true)
-            }
-        }.frame(minHeight: 44).accessibilityLabel("Simulation speed, \(speedLabel)")
-    }
-    private func previewSummary(_ preview: PlannedRoute) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("\(durationMinutes(previewDuration(preview))) min estimate").font(.title.bold())
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
-                        Text("\(previewArrival(preview, at: context.date)) \(arriveBy ? "arrival" : "ETA") · \(distanceLabel(preview.distance))")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    Text((session.useRoadSpeeds ? (preview.speedSegments.isEmpty ? "Fallback \(speedLabel)" : "Road speeds") : "At \(speedLabel)") + (preview.plannedDelaySeconds > 0 ? " · \(waitLabel(preview.plannedDelaySeconds)) stops" : ""))
-                        .font(.footnote).foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, alignment: .leading)
-                Button { nameRoute(stops) } label: { Image(systemName: "bookmark").font(.title3).frame(width: 44, height: 44) }
-                    .accessibilityLabel("Save this route")
-            }
-            compactMetadataStatus(for: preview)
-        }.padding(16).background(contentFill, in: RoundedRectangle(cornerRadius: 24))
+            HStack(spacing: 6) {
+                Image(systemName: "speedometer")
+                Text(session.useRoadSpeeds ? "Auto Speed" : speedLabel)
+                Image(systemName: "chevron.down").font(.caption.bold())
+            }.frame(minHeight: 44).fixedSize(horizontal: true, vertical: false)
+        }.accessibilityLabel(session.useRoadSpeeds ? "Automatic speed" : "Simulation speed, \(speedLabel)")
     }
 
     private var showsDraftActionBar: Bool {
@@ -1171,30 +1523,57 @@ struct LocationSimulationView: View {
         if let preview, showsDraftActionBar {
             VStack(spacing: 8) {
                 if editing {
-                    Text("The final ETA is recalculated from your live position when you apply.")
+                    Text("Applies from your current simulated position.")
                         .font(.footnote).foregroundStyle(.secondary)
                 } else if arriveBy && !previewTiming(preview).feasible {
                     Label("Choose a later arrival or shorten your stays.", systemImage: "exclamationmark.triangle")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Button { applyPreview(preview) } label: {
-                    HStack(spacing: 8) {
-                        if applyingRoute { ProgressView().tint(.white) }
-                        else { Image(systemName: editing ? "checkmark" : "play.fill") }
-                        Text(applyingRoute ? "Applying…" : editing ? "Apply Changes" : leaveLater ? "Start Scheduled Route" : "Go")
-                            .font(.headline)
-                    }.frame(maxWidth: .infinity, minHeight: 44)
-                }.buttonBorderShape(.roundedRectangle(radius: 18))
-                    .omegaGlassButton(prominent: true).tint(OmegaMapPalette.blue)
-                    .disabled(applyingRoute || (!editing && arriveBy && !previewTiming(preview).feasible))
-                    .accessibilityLabel(editing ? "Apply route changes and keep playback state" : leaveLater ? "Start scheduled route" : "Go, start simulation")
-            }.padding(.horizontal, 16).padding(.vertical, 10)
-                .background(.regularMaterial)
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    let plan = previewTiming(preview, at: context.date)
+                    let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 8))
+                    layout {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("\(durationMinutes(plan.duration)) min")
+                                .font(.title2.bold()).monospacedDigit()
+                                .contentTransition(reduceMotion ? .opacity : .numericText())
+                                .animation(detailMotion, value: durationMinutes(plan.duration))
+                            Text("\(previewArrival(duration: plan.duration, at: context.date)) ETA · \(distanceLabel(preview.distance))")
+                                .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 8) {
+                            Button { nameRoute(stops) } label: {
+                                Image(systemName: "bookmark").font(.system(size: 21, weight: .medium)).frame(width: 44, height: 44)
+                            }.foregroundStyle(.primary).omegaGlass(in: Circle(), interactive: true)
+                                .accessibilityLabel("Save this route")
+                            Button { applyPreview(preview) } label: {
+                                HStack(spacing: 5) {
+                                    if applyingRoute { ProgressView().tint(.white) }
+                                    Text(applyingRoute ? "Starting…" : editing ? "Apply" : leaveLater ? "Schedule" : "Go")
+                                        .font(.title3.bold()).fixedSize(horizontal: true, vertical: false)
+                                }.frame(minWidth: 46, minHeight: 46)
+                            }.buttonBorderShape(.roundedRectangle(radius: 20))
+                                .omegaGlassButton(prominent: true).tint(editing ? OmegaMapPalette.blue : OmegaMapPalette.start)
+                                .disabled(applyingRoute || concludingActionID != nil || (!editing && arriveBy && !plan.feasible))
+                                .accessibilityLabel(editing ? "Apply route changes and keep playback state" : leaveLater ? "Start scheduled route" : "Go, start simulation")
+                        }
+                    }
+                }
+            }.dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                .padding(.horizontal, 17).padding(.vertical, 10)
+                .omegaGlass(in: RoundedRectangle(cornerRadius: 30))
+                .padding(.horizontal, 10).padding(.bottom, 5)
+                .background {
+                    Rectangle().fill(.regularMaterial)
+                        .mask(LinearGradient(colors: [.clear, .black, .black], startPoint: .top, endPoint: .bottom))
+                        .padding(.top, -20).ignoresSafeArea(edges: .bottom)
+                }
         }
     }
 
     private func applyPreview(_ preview: PlannedRoute) {
-        guard !applyingRoute else { return }
+        guard !applyingRoute, concludingActionID == nil else { return }
         guard editing || !arriveBy || previewTiming(preview).feasible else {
             error = "Choose a later arrival time or shorten your stays before starting."
             return
@@ -1215,10 +1594,25 @@ struct LocationSimulationView: View {
                 library.recordRoute(session.plannedRoute?.stops ?? scheduledRoute.stops)
                 if !wasEditing, let enriched = self.preview, enriched.id == scheduledRoute.id { _ = session.applyRoadMetadata(enriched) }
                 cancelDraft(); followsSimulation = true
+                // Start facing the first road instead of spinning from north on
+                // the first tick. The dot then follows actual accepted movement.
+                if let point = session.coordinate,
+                   let next = session.remainingRouteCoordinates.first(where: {
+                       MKMapPoint($0).distance(to: MKMapPoint(point)) > 4
+                   }) {
+                    updateHeading(from: point, to: next)
+                }
                 // A matching preview request continues after Go. Imported or
                 // rebased routes also get a request if none exists yet.
                 if let currentRoute = session.plannedRoute { loadRoadMetadata(for: currentRoute) }
-                if let point = session.coordinate { center(on: point) }
+                if let point = session.coordinate {
+                    if reduceMotion { center(on: point) }
+                    else {
+                        focusFlight = MapCamera(centerCoordinate: point, distance: 1100, heading: simulatedHeading, pitch: 48)
+                        isFocusing = true
+                        focusGeneration &+= 1
+                    }
+                }
                 setDetent(compactDetent)
             }
         }
@@ -1249,7 +1643,7 @@ struct LocationSimulationView: View {
                 }
             }
         }
-        .draggable(isStart ? "" : stop.id.uuidString)
+        .modifier(OmegaDraggableStop(id: stop.id, enabled: !isStart))
         .dropDestination(for: String.self) { items, _ in
             guard !applyingRoute, index >= firstMovableIndex, let value = items.first,
                   let source = stops.firstIndex(where: { $0.id.uuidString == value }), source >= firstMovableIndex,
@@ -1298,11 +1692,11 @@ struct LocationSimulationView: View {
                 Button { moveStop(stop.id, by: 1) } label: { Label("Move Down", systemImage: "arrow.down") }
             }
         } label: {
-            Image(systemName: "line.3.horizontal").font(.system(size: 20, weight: .medium))
+            Image(systemName: "ellipsis.circle").font(.system(size: 21, weight: .medium))
                 .foregroundStyle(.secondary).frame(width: 44, height: 44)
         }.accessibilityLabel("Reorder and options for \(stop.title)")
         Button(role: .destructive) { removeStop(stop.id) } label: {
-            Image(systemName: "minus.circle.fill").font(.system(size: 22)).frame(width: 44, height: 44)
+            Image(systemName: "minus.circle.fill").font(.system(size: 20)).frame(width: 44, height: 44)
         }.buttonStyle(OmegaQuietButtonStyle()).foregroundStyle(.red).accessibilityLabel("Remove \(stop.title)")
     }
 
@@ -1324,72 +1718,92 @@ struct LocationSimulationView: View {
         stops.swapAt(index, destination); removedStop = nil; invalidatePreview(preservingSheet: true)
     }
 
-    private func toggleSpeed() { openTiming(forActiveRoute: tripIsVisible) }
+    private func toggleSpeed() { setDetent(.large); requestSheetScroll(.speed) }
     private var speedControl: some View {
         VStack(spacing: 10) {
+            Text("Speed").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
             Picker("Speed mode", selection: $session.useRoadSpeeds) {
-                Text("Road Limits").tag(true)
+                Text("Automatic").tag(true)
                 Text("Constant").tag(false)
-            }.pickerStyle(.segmented).padding(.top, 12)
+            }.modifier(OmegaSchedulePicker())
             routeOptionValue(session.useRoadSpeeds ? "Fallback speed" : "Simulation speed", value: "\(Int(speed.wrappedValue.rounded())) \(units.speedSymbol)")
                 .font(.subheadline.weight(.semibold))
             Slider(value: speed, in: speedRange, step: 1).accessibilityLabel("Simulation speed in \(units.speedSymbol)")
             HStack { Text("1 \(units.speedSymbol)"); Spacer(); Text("\(Int(speedRange.upperBound)) \(units.speedSymbol)") }
                 .font(.caption).foregroundStyle(.secondary)
             if session.useRoadSpeeds {
-                Text(roadMetadataAllowed ? "Uses mapped limits and road-type estimates. Fallback applies while details load or are unavailable." : "Enable Mapped Road Details below in Route Options to use road speeds. Fallback applies until then.")
+                Text("Uses mapped speed limits first, then estimates. The fallback applies when neither is available.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-        }.padding(.horizontal, 14).padding(.bottom, 10)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 22))
+        }.padding(16)
+            .background(contentFill, in: RoundedRectangle(cornerRadius: 24))
             .animation(detailMotion, value: session.useRoadSpeeds)
     }
     private var playbackBanner: some View {
-        HStack(spacing: 14) {
-            OmegaStatusSymbol(name: session.currentWait != nil ? "clock.fill" : session.playbackState == .playing ? "location.north.circle.fill" : session.playbackState == .arrived ? "checkmark.circle.fill" : "pause.circle.fill")
-                .font(.system(size: 32, weight: .medium)).foregroundStyle(OmegaMapPalette.blue)
-                .frame(width: 48, height: 48)
-                .background(OmegaMapPalette.blue.opacity(0.10), in: Circle())
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 12) {
+            OmegaStatusSymbol(name: playbackSymbol)
+                .font(.system(size: 34, weight: .medium))
+                .foregroundStyle(session.currentWait?.kind == .trafficLight ? .red : OmegaMapPalette.blue)
+                .frame(width: 44, height: 44).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
                 Text(playbackTitle).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                     .contentTransition(.opacity)
                 Text(playbackDestination)
                     .font(.title3.bold()).lineLimit(2)
                     .contentTransition(.opacity)
                     .animation(fadeMotion, value: session.remainingStops.first?.id)
+                if let next = session.nextRedLightDistance, next > 0, next < 320,
+                   session.currentWait == nil && session.playbackState == .playing {
+                    Label("Red light in \(distanceLabel(next))", systemImage: "light.beacon.max")
+                        .font(.footnote.weight(.semibold)).monospacedDigit().foregroundStyle(.secondary)
+                        .transition(rowTransition)
+                }
             }.frame(maxWidth: .infinity, alignment: .leading)
-        }.padding(18).frame(minHeight: 88)
-            .omegaGlass(in: RoundedRectangle(cornerRadius: 30))
-            .animation(fadeMotion, value: playbackTitle)
+            if session.playbackState != .arrived {
+                Button { toggleSpeed() } label: {
+                    VStack(spacing: 0) {
+                        Text(currentSpeedLabel).monospacedDigit().font(.title2.bold())
+                            .contentTransition(reduceMotion ? .opacity : .numericText())
+                            .animation(detailMotion, value: currentSpeedLabel)
+                        Text(units.speedSymbol).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    }.padding(.horizontal, 6).padding(.vertical, 5)
+                        .frame(minWidth: 56, minHeight: 56)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 19))
+                }.buttonStyle(OmegaQuietButtonStyle())
+                    .accessibilityLabel("Current speed, \(currentSpeedLabel) \(units.speedSymbol)")
+                    .accessibilityHint("Opens speed options")
+            }
+        }.padding(16).frame(minHeight: 86)
+            .omegaGlass(in: RoundedRectangle(cornerRadius: 32))
+            .animation(detailMotion, value: playbackTitle)
+            .animation(detailMotion, value: (session.nextRedLightDistance ?? 500) < 320)
     }
+
+    // MARK: - Trip and arrival
+
+    private var playbackSymbol: String {
+        if session.playbackState == .paused { return "pause.circle.fill" }
+        if session.currentWait?.kind == .trafficLight { return "light.beacon.max.fill" }
+        if session.currentWait != nil { return "clock.fill" }
+        if session.playbackState == .arrived { return "checkmark.circle.fill" }
+        return "location.north.circle.fill"
+    }
+
     private var tripCard: some View {
         VStack(spacing: 12) {
             if dynamicTypeSize.isAccessibilitySize {
-                VStack(spacing: 20) { tripMetrics }
+                VStack(spacing: 2) {
+                    let arrival = session.playbackState == .paused ? "—" : arrivalTime(duration: session.remainingDuration, at: session.arrivedAt ?? .now)
+                    tripMetric(arrival, label: session.playbackState == .arrived ? "arrived" : "arrival")
+                    Text("\(durationMinutes(session.remainingDuration)) min · \(distanceLabel(session.remainingDistance))")
+                        .font(.headline).monospacedDigit()
+                        .contentTransition(reduceMotion ? .opacity : .numericText())
+                        .animation(fadeMotion, value: durationMinutes(session.remainingDuration))
+                }.dynamicTypeSize(...DynamicTypeSize.accessibility2)
             } else {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 8) { tripMetrics }
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) { tripMetrics }
-                }
-            }
-            if let target = session.plannedRoute?.arrivalDate {
-                Button { openTiming(forActiveRoute: true) } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "clock.badge.checkmark")
-                        Text("Arrive by \(target.formatted(date: .omitted, time: .shortened))").font(.subheadline.weight(.semibold))
-                        Spacer(minLength: 0)
-                        Image(systemName: "pencil").font(.caption)
-                    }.frame(minHeight: 44)
-                }.accessibilityLabel("Change arrival time, \(target.formatted(date: .omitted, time: .shortened))")
-                if let adjustment = session.arrivalAdjustment {
-                    if let warning = adjustment.warning {
-                        Label(warning, systemImage: "exclamationmark.triangle")
-                            .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                    } else if adjustment.skippedTrafficLightCount > 0 || adjustment.speedMultiplier > 1.01 {
-                        Text("Pace adjusted\(adjustment.skippedTrafficLightCount > 0 ? " · \(adjustment.skippedTrafficLightCount) lights made green" : "")")
-                            .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                    }
                 }
             }
             if let wait = session.currentWait {
@@ -1401,55 +1815,112 @@ struct LocationSimulationView: View {
                     Button(waitButtonTitle) { session.skipCurrentWait() }
                         .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
                         .disabled(!session.canSkipWait || concludingActionID != nil)
-                }.padding(.horizontal, 12).background(contentFill, in: RoundedRectangle(cornerRadius: 18))
+                }.dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .padding(.horizontal, 12).background(contentFill, in: RoundedRectangle(cornerRadius: 18))
                     .transition(.opacity)
             }
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(spacing: 12) { tripActions }
+            if dynamicTypeSize.isAccessibilitySize && session.playbackState == .arrived {
+                VStack(spacing: 12) { tripActions }.dynamicTypeSize(...DynamicTypeSize.accessibility1)
             } else {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) { tripActions }
                     VStack(spacing: 8) { tripActions }
-                }
+                }.dynamicTypeSize(...DynamicTypeSize.accessibility1)
             }
-            if let activeRoute = session.plannedRoute { compactMetadataStatus(for: activeRoute) }
-            routeOptions(active: true)
+            if session.playbackState != .arrived {
+                liveRoadStatus.dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                routeOptions(active: true)
+            } else {
+                Text("Your simulated location stays here until you restore it.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
         }
         .animation(detailMotion, value: session.currentWait != nil)
         .animation(detailMotion, value: session.plannedRoute?.arrivalDate != nil)
         .animation(fadeMotion, value: session.playbackState)
     }
     @ViewBuilder private var tripMetrics: some View {
-        tripMetric(session.playbackState == .paused ? "—" : arrivalTime(duration: session.remainingDuration), label: "arrival")
+        let label = session.playbackState == .arrived ? "arrived" : "arrival"
+        tripMetric(session.playbackState == .paused ? "—" : arrivalTime(duration: session.remainingDuration, at: session.arrivedAt ?? .now), label: label)
         tripMetric("\(durationMinutes(session.remainingDuration))", label: "min")
         tripMetric(units.distance(session.remainingDistance).value, label: units.distance(session.remainingDistance).unit)
-        tripMetric(currentSpeedLabel, label: units.speedSymbol, accessibility: "Current speed, \(currentSpeedLabel) \(units.speedSymbol)")
     }
+    private var liveRoadStatus: some View {
+        Button { openTiming(forActiveRoute: true) } label: {
+            HStack(spacing: 8) {
+                if !dynamicTypeSize.isAccessibilitySize { Image(systemName: "road.lanes").font(.headline) }
+                Text(liveSpeedSource).font(.subheadline.weight(.medium)).monospacedDigit()
+                    .contentTransition(.opacity).animation(fadeMotion, value: liveSpeedSource)
+                Spacer(minLength: 0)
+                if session.arrivalAdjustment?.warning != nil {
+                    Label("Check ETA", systemImage: "exclamationmark.triangle.fill").font(.subheadline.weight(.semibold))
+                } else {
+                    if let target = session.plannedRoute?.arrivalDate {
+                        ViewThatFits(in: .horizontal) {
+                            Text("By \(target.formatted(date: .omitted, time: .shortened))").fixedSize()
+                            Image(systemName: "clock.badge.checkmark")
+                        }.font(.subheadline.weight(.semibold))
+                            .accessibilityLabel("Options, arrive by \(target.formatted(date: .omitted, time: .shortened))")
+                    } else {
+                        if !dynamicTypeSize.isAccessibilitySize {
+                            Text("Options").font(.subheadline.weight(.semibold))
+                        }
+                    }
+                }
+                Image(systemName: "chevron.up").font(.caption.bold())
+            }.frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(OmegaQuietButtonStyle()).foregroundStyle(.primary)
+            .accessibilityHint("Shows arrival time, speed, traffic lights and road details")
+    }
+
+    private var liveSpeedSource: String {
+        if !session.useRoadSpeeds { return "Constant · \(speedLabel)" }
+        if let segment = session.currentRoadSegment {
+            let limit = Int((segment.metersPerSecond * units.speedMultiplier).rounded())
+            return "\(segment.isEstimated ? "Estimate" : "Limit") · \(limit) \(units.speedSymbol)"
+        }
+        return "Fallback · \(Int(speed.wrappedValue.rounded())) \(units.speedSymbol)"
+    }
+
     @ViewBuilder private var tripActions: some View {
-        Button {
-            if session.playbackState == .playing { session.pausePlayback() } else { session.resumePlayback() }
-        } label: {
-            Label {
-                Text(session.playbackState == .arrived ? "Arrived" : session.playbackState == .playing ? "Pause" : "Resume")
-                    .contentTransition(.opacity)
-            } icon: {
-                OmegaStatusSymbol(name: session.playbackState == .arrived ? "checkmark.circle.fill" : session.playbackState == .playing ? "pause.fill" : "play.fill")
-                    .frame(width: 16)
-            }.font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 44)
-                .animation(fadeMotion, value: session.playbackState)
-        }.omegaGlassButton(prominent: true).disabled(session.playbackState == .arrived || concludingActionID != nil)
-        Button { editRoute() } label: {
-            Label("Edit Route", systemImage: "pencil").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 44)
-        }.omegaGlassButton().disabled(concludingActionID != nil)
-        Menu {
-            Button { openTiming(forActiveRoute: true) } label: { Label("Change Arrival Time", systemImage: "clock") }
-            Button { toggleSpeed() } label: { Label("Speed Settings", systemImage: "speedometer") }
-            Button { if let route = session.plannedRoute { nameRoute(route.stops) } } label: { Label("Save Route", systemImage: "bookmark") }
-            Button(role: .destructive) { concludeRoute(restoring: false) } label: { Label("End Route", systemImage: "stop.fill") }
-            restoreButton
-            Button { setup = true } label: { Label("Settings", systemImage: "gearshape") }
-        } label: { Image(systemName: "ellipsis").font(.title3).frame(width: 44, height: 44) }
-            .omegaGlassButton().accessibilityLabel("Route options")
+        if session.playbackState == .arrived {
+            Button { concludeRoute(restoring: true) } label: {
+                Text("Restore Real Location").font(.headline).frame(maxWidth: .infinity, minHeight: 40)
+            }.omegaGlassButton(prominent: true).disabled(concludingActionID != nil)
+            Button { concludeRoute(restoring: false) } label: {
+                Text("Keep Location").font(.headline).frame(maxWidth: .infinity, minHeight: 40)
+            }.omegaGlassButton().foregroundStyle(.primary).disabled(concludingActionID != nil)
+        } else {
+            Button {
+                if session.playbackState == .playing { session.pausePlayback() } else { session.resumePlayback() }
+            } label: {
+                HStack(spacing: 6) {
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        OmegaStatusSymbol(name: session.playbackState == .playing ? "pause.fill" : "play.fill")
+                    }
+                    Text(session.playbackState == .playing ? "Pause" : "Resume")
+                        .contentTransition(.opacity)
+                }.font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 40)
+                    .animation(fadeMotion, value: session.playbackState)
+            }.omegaGlassButton(prominent: true).disabled(concludingActionID != nil)
+            Button { editRoute() } label: {
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize { Text("Edit") }
+                    else { Label("Edit", systemImage: "pencil") }
+                }.font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 40)
+            }.omegaGlassButton().foregroundStyle(.primary).disabled(concludingActionID != nil)
+                .accessibilityLabel("Edit Route")
+            Button { showEndActions = true } label: {
+                Text("End").font(.subheadline.bold()).frame(minWidth: 40, minHeight: 40)
+            }.omegaGlassButton(prominent: true).tint(.red).disabled(concludingActionID != nil)
+                .accessibilityLabel("End Route")
+                .confirmationDialog("End Route", isPresented: $showEndActions, titleVisibility: .visible) {
+                    Button("Restore Real Location") { concludeRoute(restoring: true) }
+                    Button("End & Hold Location") { concludeRoute(restoring: false) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { Text("Restore your real location or stay at the current simulated point.") }
+        }
     }
     private func openTiming(forActiveRoute: Bool) {
         if forActiveRoute && !arrivalDraftHasChanges { syncActiveTiming() }
@@ -1469,6 +1940,7 @@ struct LocationSimulationView: View {
         leaveLater = false
     }
     private func concludeRoute(restoring: Bool) {
+        guard concludingActionID == nil, !isSettingLocation, !applyingRoute else { return }
         let id = UUID(); concludingActionID = id
         if !restoring { cancelDraft() }
         Task {
@@ -1476,12 +1948,16 @@ struct LocationSimulationView: View {
             else { await session.endPlayback() }
             guard concludingActionID == id else { return }
             concludingActionID = nil
-            if !session.isActive { cancelDraft() }
-            setDetent(.height(290))
+            if !session.isActive {
+                cancelDraft(); followsSimulation = false
+                if restoring { moveCamera(to: .userLocation(fallback: .automatic)) }
+            }
+            setDetent(restingDetent)
         }
     }
     private func editRoute() {
         guard concludingActionID == nil, let point = session.coordinate, let activeRoute = session.plannedRoute else { return }
+        cameraBeforeEditing = camera; followedBeforeEditing = followsSimulation
         followsSimulation = false; editingRouteID = activeRoute.id
         stops = [SimulationStop(title: "Simulated Location", coordinate: point)] + session.remainingStops
         arriveBy = activeRoute.arrivalDate != nil
@@ -1491,13 +1967,17 @@ struct LocationSimulationView: View {
         requestSheetScroll(.top)
     }
     private func tripMetric(_ value: String, label: String, accessibility: String? = nil) -> some View {
-        VStack(spacing: 2) {
-            Text(value).font(.title2.bold()).monospacedDigit()
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
+            : AnyLayout(VStackLayout(spacing: 2))
+        return layout {
+            Text(value).font(.title.bold()).monospacedDigit()
                 .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
                 .contentTransition(reduceMotion ? .opacity : .numericText())
                 .animation(fadeMotion, value: value)
             Text(label).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-        }.frame(maxWidth: .infinity).accessibilityElement(children: .combine)
+        }.dynamicTypeSize(...DynamicTypeSize.accessibility2)
+            .frame(maxWidth: .infinity).accessibilityElement(children: .combine)
             .accessibilityLabel(accessibility ?? "\(value) \(label)")
     }
     private var playbackDestination: String {
@@ -1520,11 +2000,11 @@ struct LocationSimulationView: View {
         now.addingTimeInterval(max(0, duration)).formatted(date: .omitted, time: .shortened)
     }
     private func previewDuration(_ route: PlannedRoute) -> TimeInterval { previewTiming(route).duration }
-    private func previewTiming(_ route: PlannedRoute, at now: Date = .now) -> (duration: TimeInterval, feasible: Bool) {
+    private func previewTiming(_ route: PlannedRoute, at now: Date = .now) -> (duration: TimeInterval, feasible: Bool, skipped: Set<UUID>) {
         let retained = editing ? session.currentWait : nil
         let retainedWait = retained?.remainingSeconds ?? 0
         guard arriveBy else {
-            return (route.duration(atSpeed: session.speedMetersPerSecond, useRoadSpeeds: session.useRoadSpeeds) + retainedWait, true)
+            return (route.duration(atSpeed: session.speedMetersPerSecond, useRoadSpeeds: session.useRoadSpeeds) + retainedWait, true, [])
         }
         let profile = RouteSpeedProfile(segments: session.useRoadSpeeds ? route.speedSegments : [], length: route.distance)
         let travel: (Double) -> TimeInterval = { multiplier in
@@ -1532,7 +2012,8 @@ struct LocationSimulationView: View {
                              multiplier: multiplier, maximumSpeed: ArrivalAdjustment.maximumSpeedMetersPerSecond)
         }
         let events = route.timingEvents
-        var lights = events.filter { $0.trafficLightID != nil }.map(\.seconds)
+        let lightEvents = events.filter { $0.trafficLightID != nil }
+        var lights = lightEvents.map(\.seconds)
         let retainedRed = retained?.kind == .trafficLight
         if retainedRed { lights.append(retainedWait) }
         let fixedWait = events.filter { $0.trafficLightID == nil }.reduce(retainedRed ? 0 : retainedWait) { $0 + $1.seconds }
@@ -1542,12 +2023,17 @@ struct LocationSimulationView: View {
         let plan = ArrivalTimingPlan(availableSeconds: arrivalDate.timeIntervalSince(now) - initialReserve, fixedWaitSeconds: fixedWait,
                                     redLightSeconds: lights, travelDuration: travel)
         let lightWait = lights.enumerated().filter { !plan.skippedLightIndices.contains($0.offset) }.reduce(0) { $0 + $1.element }
-        return (travel(plan.speedMultiplier) + fixedWait + lightWait + initialReserve, plan.isFeasible)
+        let skipped = Set(plan.skippedLightIndices.compactMap { index in
+            lightEvents.indices.contains(index) ? lightEvents[index].trafficLightID : nil
+        })
+        return (travel(plan.speedMultiplier) + fixedWait + lightWait + initialReserve, plan.isFeasible, skipped)
     }
-    private func previewArrival(_ preview: PlannedRoute, at now: Date) -> String {
-        if arriveBy { return arrivalDate.formatted(date: .omitted, time: .shortened) }
+    private func previewArrival(duration: TimeInterval, at now: Date) -> String {
+        // The schedule shortcut displays the target. The ETA here is the
+        // predicted arrival, which can be much earlier than a loose deadline.
         let departure = !editing && leaveLater ? max(now, departureDate) : now
-        return arrivalTime(duration: previewDuration(preview), at: departure)
+        let expected = departure.addingTimeInterval(max(0, duration))
+        return expected.formatted(date: Calendar.current.isDate(expected, inSameDayAs: now) ? .omitted : .abbreviated, time: .shortened)
     }
     private func waitLabel(_ seconds: Double) -> String {
         let total = max(0, Int(ceil(seconds)))
@@ -1555,11 +2041,11 @@ struct LocationSimulationView: View {
         if total < 3600 { return "\(total / 60) min" + (total % 60 > 0 ? " \(total % 60) sec" : "") }
         return "\(total / 3600) hr" + ((total % 3600) / 60 > 0 ? " \((total % 3600) / 60) min" : "")
     }
-    private func choose(_ stop: SimulationStop) {
-        guard !applyingRoute else { return }
+    private func choose(_ stop: SimulationStop, subtitle: String? = nil) {
+        guard !applyingRoute, !isSettingLocation else { return }
         if let pinTarget {
             library.savePin(kind: pinTarget, name: library.pins.first(where: { $0.id == replacingPinID })?.name, place: stop, replacing: replacingPinID)
-            cancelPinSearch(); selected = stop; setDetent(.height(290))
+            cancelPinSearch(); selected = stop; selectedSubtitle = subtitle; setDetent(placeDetent)
         } else if !stops.isEmpty || editing || needsStart {
             guard let searchTarget else { return }
             switch searchTarget {
@@ -1576,7 +2062,12 @@ struct LocationSimulationView: View {
             invalidatePreview(preservingSheet: true)
         } else {
             cancelStopSearch()
-            selected = stop; setDetent(.height(290))
+            selected = stop; selectedSubtitle = subtitle; setDetent(placeDetent)
+        }
+        if selected == nil && (needsStart || !stops.isEmpty) {
+            if !needsStart && stops.count == 1 && searchTarget == nil {
+                beginStopSearch(.addStop)
+            } else { setDetent(previewDetent) }
         }
         savedFeedback = nil; followsSimulation = false
         moveCamera(to: .region(MKCoordinateRegion(center: stop.coordinate, latitudinalMeters: 2500, longitudinalMeters: 2500)))
@@ -1594,13 +2085,17 @@ struct LocationSimulationView: View {
         invalidatePreview()
     }
     private func beginStopSearch(_ target: RouteSearchTarget) {
-        placeSearch.cancel()
+        currentLocation.cancel(); mapPick = false; placeSearch.cancel()
         query = ""; searchTarget = target
         setDetent(.large); searchFocused = true
     }
     private func cancelStopSearch() {
         placeSearch.cancel()
-        query = ""; searchTarget = nil; searchFocused = false
+        currentLocation.cancel(); mapPick = false
+        query = ""; searchTarget = nil; searchFocused = false; searchEngaged = false
+        // Releasing FocusState during an interactive detent change can leave
+        // the native text field as first responder after the control morphs.
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
     private func cancelDraft() {
         routeTask?.cancel(); planner.cancel(); requestID = UUID(); loading = false
@@ -1618,11 +2113,18 @@ struct LocationSimulationView: View {
         let now = Date.now
         // Following uses a bounded, camera-only interpolation. Nothing waits for
         // it to finish, and a map gesture immediately relinquishes following.
-        let duration = following ? min(0.65, max(0.12, now.timeIntervalSince(lastFollowUpdate ?? now.addingTimeInterval(-0.5)))) : 0.5
+        let duration = following ? min(0.50, max(0.12, now.timeIntervalSince(lastFollowUpdate ?? now.addingTimeInterval(-0.5)))) : (tripIsVisible ? 0.42 : 0.5)
         lastFollowUpdate = following ? now : nil
         withAnimation(OmegaMotion.camera(duration: duration, following: following, reduceMotion: reduceMotion)) {
             camera = position
         }
+    }
+    private func updateHeading(from previous: CLLocationCoordinate2D, to point: CLLocationCoordinate2D) {
+        let radians = Double.pi / 180
+        let a = previous.latitude * radians, b = point.latitude * radians
+        let longitude = (point.longitude - previous.longitude) * radians
+        let heading = atan2(sin(longitude) * cos(b), cos(a) * sin(b) - sin(a) * cos(b) * cos(longitude)) / radians
+        simulatedHeading = continuousHeading(heading, from: simulatedHeading)
     }
     private func continuousHeading(_ target: Double, from current: Double) -> Double {
         var delta = (target - current).truncatingRemainder(dividingBy: 360)
@@ -1646,6 +2148,9 @@ struct LocationSimulationView: View {
         error = nil
         if stops.count >= 2, !needsStart { calculate() }
     }
+
+    // MARK: - Directions and road data
+
     private func calculate() {
         guard stops.count >= 2, !needsStart else { return }
         routeTask?.cancel(); planner.cancel()
@@ -1658,6 +2163,11 @@ struct LocationSimulationView: View {
                 var result = try await planner.calculate(stops: requestedStops)
                 guard !Task.isCancelled, requestID == id else { return }
                 result.stops = stops
+                // Draft IDs isolate stale callbacks. A draft of a live drive
+                // still uses that drive's random draw at each intersection.
+                if editing, let active = session.plannedRoute, active.id == editingRouteID {
+                    result.roadSampleSeed = active.roadSampleSeed ?? active.id
+                }
                 preview = result; loading = false
                 loadRoadMetadata(for: result)
                 error = nil
@@ -1678,41 +2188,76 @@ struct LocationSimulationView: View {
         }
     }
     @ViewBuilder private func compactMetadataStatus(for route: PlannedRoute) -> some View {
-        if roadMetadataAllowed, let request = roadMetadataRequests[route.id] {
-            let status = request.isLoading
-                ? (request.notice == nil ? "Loading road details…" : "Updating road details…")
-                : request.failed
-                    ? (request.retryAt != nil ? "Road details delayed · Retry scheduled" : request.providerUnavailable ? "Road-data servers unavailable" : "Road details unavailable")
-                    : mappedTrafficLights ? "Road details updated · \(route.trafficLights.count) mapped lights" : "Road details updated"
-            Button { openTiming(forActiveRoute: tripIsVisible) } label: {
+        if let request = roadMetadataRequests[route.id] {
+            let status = roadStatus(route, request)
+            Button { setDetent(.large); requestSheetScroll(.roads) } label: {
                 HStack(spacing: 8) {
                     if request.isLoading { ProgressView().controlSize(.small) }
                     else { Image(systemName: request.failed ? "clock.arrow.circlepath" : "checkmark.circle") }
-                    Text(status).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    Text(status).font(.footnote.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                         .contentTransition(.opacity)
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.down").font(.caption)
                 }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            }.buttonStyle(OmegaQuietButtonStyle()).foregroundStyle(.secondary)
+            }.buttonStyle(OmegaQuietButtonStyle()).foregroundStyle(Color.primary)
                 .accessibilityLabel("Road detail status, \(status)")
                 .accessibilityHint("Opens route options.")
                 .animation(fadeMotion, value: status)
         }
     }
+    private func roadStatus(_ route: PlannedRoute, _ request: RoadMetadataRequest) -> String {
+        if request.isLoading && request.source == nil { return "Checking road details…" }
+        let speedSource: String
+        if !session.useRoadSpeeds { speedSource = "Constant \(speedLabel)" }
+        else if request.mappedLimitFraction > 0 { speedSource = "Mapped limits" }
+        else if !route.speedSegments.isEmpty { speedSource = "Estimated speeds" }
+        else { speedSource = "Fallback \(speedLabel)" }
+        var parts = [speedSource]
+        if mappedTrafficLights {
+            let red = plannedReds(route).count
+            let count = route.trafficLights.count
+            if count > 0 { parts.append("\(red) red of \(count) \(count == 1 ? "light" : "lights")") }
+            else { parts.append(request.isLoading ? "Checking lights" : "No mapped lights") }
+        }
+        if request.failed { parts.append("Offline") }
+        return parts.joined(separator: " · ")
+    }
+
     private func metadataRetryStatus(_ retryAt: Date) -> some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let seconds = max(0, Int(ceil(retryAt.timeIntervalSince(context.date))))
-            Text(seconds > 0 ? "Using fallback where needed. Retrying in \(seconds) seconds." : "Using fallback where needed. Retrying shortly…")
+            Text(seconds > 0 ? "Retrying in \(seconds) seconds." : "Retrying shortly…")
                 .font(.caption).monospacedDigit().foregroundStyle(.secondary)
         }
     }
     @ViewBuilder private var metadataStatus: some View {
         if let route, let request = roadMetadataRequests[route.id] {
             VStack(alignment: .leading, spacing: 6) {
-                if let notice = request.notice {
+                if mappedTrafficLights, !route.trafficLights.isEmpty {
+                    let red = plannedReds(route)
+                    let delays = red.reduce(0.0) { $0 + $1.delaySeconds }
+                    LabeledContent("Mapped lights", value: "\(route.trafficLights.count)").font(.subheadline)
+                    LabeledContent(tripIsVisible ? "Remaining reds" : "Planned red lights", value: "\(red.count) · \(waitLabel(delays))").font(.subheadline)
+                }
+                if let source = request.source {
+                    let caption = switch source {
+                    case .offline: "On-device road map"
+                    case .online: "Online road map"
+                    case .combined: "On-device and online maps"
+                    case .estimate: "Route estimates"
+                    }
+                    Label(caption, systemImage: source == .offline ? "internaldrive" : "map")
+                        .font(.subheadline.weight(.semibold))
+                    if request.mappedLimitFraction > 0 {
+                        Text("Mapped limits cover \(request.mappedLimitFraction.formatted(.percent.precision(.fractionLength(0)))) of the checked distance.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if let notice = request.notice, request.failed || request.progress < 1 {
                     Text(notice).font(.caption).foregroundStyle(.secondary)
                 }
                 if request.isLoading {
+                    if request.progress > 0 { ProgressView(value: min(1, request.progress)) }
                     HStack(alignment: .top, spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text(request.notice == nil
@@ -1742,16 +2287,14 @@ struct LocationSimulationView: View {
         if let activeRoute = session.plannedRoute { routes[activeRoute.id] = activeRoute }
         if let preview { routes[preview.id] = preview }
         for var route in routes.values {
-            if !roadMetadataAllowed || !mappedTrafficLights {
-                route.trafficLights = []
-                if !roadMetadataAllowed { route.speedSegments = [] }
+            if !mappedTrafficLights || redLightProbability == 0 {
+                route.clearRedWaits(keepSignals: mappedTrafficLights)
                 if preview?.id == route.id { preview = route }
                 if session.plannedRoute?.id == route.id {
                     _ = session.applyRoadMetadata(route, clearCurrentTrafficLight: true)
                 }
             }
-            if roadMetadataAllowed { loadRoadMetadata(for: route) }
-            else { cancelRoadMetadata(for: route.id) }
+            loadRoadMetadata(for: route)
         }
         pruneRoadMetadataRequests()
     }
@@ -1770,12 +2313,11 @@ struct LocationSimulationView: View {
     }
     private func loadRoadMetadata(for route: PlannedRoute, force: Bool = false, automaticRetryCount: Int = 0) {
         pruneRoadMetadataRequests()
-        guard roadMetadataAllowed else { cancelRoadMetadata(for: route.id); return }
         guard canLoadRoadMetadata(for: route.id) else { return }
         let probability = redLightProbability
         let includesLights = mappedTrafficLights
         if !force, let existing = roadMetadataRequests[route.id],
-           existing.probability == probability, existing.includesLights == includesLights {
+           existing.probability == probability, existing.includesLights == includesLights, existing.online == roadMetadataAllowed {
             // Preserve in-flight work on Go and editor dismissal. An exhausted
             // preview gets a fresh attempt once it becomes the moving route.
             if !existing.failed || !existing.providerUnavailable || existing.task != nil || session.plannedRoute?.id != route.id { return }
@@ -1784,17 +2326,16 @@ struct LocationSimulationView: View {
         let previousNotice = hasRetainedDetails ? roadMetadataRequests[route.id]?.notice : nil
         cancelRoadMetadata(for: route.id)
         let request = RoadMetadataRequest(probability: probability, includesLights: includesLights,
-                                          notice: previousNotice)
+                                          online: roadMetadataAllowed, notice: previousNotice)
         let id = request.id
         roadMetadataRequests[route.id] = request
         roadMetadataRequests[route.id]?.task = Task { @MainActor in
             do {
-                let enriched = try await trafficPlanner.enrich(route, probability: probability, includeTrafficLights: includesLights, onUpdate: { partial in
+                _ = try await trafficPlanner.enrich(route, probability: probability, includeTrafficLights: includesLights, allowOnline: request.online, onUpdate: { partial in
                     guard !Task.isCancelled, roadMetadataRequests[route.id]?.id == id else { return }
                     applyRoadDetails(partial, to: route.id)
                 })
                 guard !Task.isCancelled, roadMetadataRequests[route.id]?.id == id else { return }
-                applyRoadDetails(enriched, to: route.id)
                 roadMetadataRequests[route.id]?.isLoading = false
                 roadMetadataRequests[route.id]?.task = nil
             } catch {
@@ -1807,9 +2348,9 @@ struct LocationSimulationView: View {
                 roadMetadataRequests[route.id]?.providerUnavailable = providerUnavailable
                 let failure = providerUnavailable ? "Road-data servers are busy or not responding. " : "Road details are unavailable. "
                 if let current, !current.speedSegments.isEmpty || !current.trafficLights.isEmpty {
-                    roadMetadataRequests[route.id]?.notice = failure + "Loaded details are retained. Unloaded sections use fallback speed; traffic-light coverage is incomplete."
+                    roadMetadataRequests[route.id]?.notice = failure + "Available limits and estimates stay active. Some lights may be missing."
                 } else {
-                    roadMetadataRequests[route.id]?.notice = failure + "Using fallback speed; traffic lights are not included."
+                    roadMetadataRequests[route.id]?.notice = failure + "Using fallback speed without mapped lights."
                 }
                 // Preview retries are bounded. Once Go succeeds, keep recovering
                 // in the background until arrival, End, or road details are off.
@@ -1838,78 +2379,24 @@ struct LocationSimulationView: View {
         }
         if session.plannedRoute?.id == routeID { _ = session.applyRoadMetadata(updated) }
         guard preview?.id == routeID || session.plannedRoute?.id == routeID else { return }
+        roadMetadataRequests[routeID]?.signalCoordinates = result.signalCoordinates
+        roadMetadataRequests[routeID]?.source = result.source
+        roadMetadataRequests[routeID]?.progress = result.progress
+        roadMetadataRequests[routeID]?.mappedLimitFraction = result.mappedLimitFraction
         roadMetadataRequests[routeID]?.notice = result.notice
     }
     private func fitRouteAboveCard(_ route: PlannedRoute) {
         let rect = MKPolyline(coordinates: route.coordinates, count: route.coordinates.count).boundingMapRect
         let aspect = max(0.1, mapSize.width / max(1, mapSize.height))
         // Reserve space for the status area, marker labels, and the trip card.
-        let topMargin = 0.10
-        let availableFraction = 0.34
-        let height = max(1, max(rect.height * 1.2 / availableFraction, rect.width * 1.2 / aspect))
+        let topMargin = tripIsVisible ? 0.22 : 0.10
+        let targetHeight = tripIsVisible ? min(300, presentedHeight) : 466
+        let availableFraction = min(0.62, max(0.19, 1 - topMargin - (targetHeight + 58) / max(1, mapSize.height)))
+        let height = max(1024, max(rect.height * 1.2 / availableFraction, rect.width * 1.34 / aspect))
         let width = height * aspect
         moveCamera(to: .rect(MKMapRect(x: rect.midX - width / 2,
             y: rect.midY - (topMargin + availableFraction / 2) * height,
             width: width, height: height)))
     }
 
-}
-
-private enum OmegaMapPalette {
-    // Deliberately keep Omega's deeper blue across iOS system tint revisions.
-    static let blue = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 10.0 / 255, green: 132.0 / 255, blue: 1, alpha: 1)
-            : UIColor(red: 0, green: 122.0 / 255, blue: 1, alpha: 1)
-    })
-}
-
-private struct OmegaHeadingDot: View {
-    let heading: Double
-    var body: some View {
-        ZStack {
-            ZStack {
-                OmegaHeadingCone()
-                    .fill(LinearGradient(colors: [OmegaMapPalette.blue.opacity(0.02), OmegaMapPalette.blue.opacity(0.42)], startPoint: .top, endPoint: .bottom))
-                    .frame(width: 66, height: 52).offset(y: -24)
-            }.frame(width: 76, height: 76).rotationEffect(.degrees(heading))
-            Circle().fill(OmegaMapPalette.blue.opacity(0.12)).frame(width: 42, height: 42)
-            Circle().fill(OmegaMapPalette.blue).frame(width: 24, height: 24)
-                .overlay(Circle().stroke(.white, lineWidth: 4))
-                .shadow(color: .black.opacity(0.2), radius: 3, y: 1)
-        }.frame(width: 76, height: 76)
-    }
-}
-private struct OmegaHeadingCone: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        path.move(to: CGPoint(x: rect.midX, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + 10))
-        path.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY + 10), control: CGPoint(x: rect.midX, y: rect.minY - 9))
-        path.closeSubpath()
-        return path
-    }
-}
-
-// Native system glass adapts to light/dark appearance and accessibility settings.
-private extension View {
-    @ViewBuilder
-    func omegaGlass<S: Shape>(in shape: S, interactive: Bool = false) -> some View {
-        if #available(iOS 26.0, *) {
-            glassEffect(.regular.interactive(interactive), in: shape)
-        } else {
-            background(.regularMaterial, in: shape)
-        }
-    }
-
-    @ViewBuilder
-    func omegaGlassButton(prominent: Bool = false) -> some View {
-        if #available(iOS 26.0, *) {
-            if prominent { buttonStyle(.glassProminent) }
-            else { buttonStyle(.glass) }
-        } else {
-            if prominent { buttonStyle(.borderedProminent) }
-            else { buttonStyle(.bordered) }
-        }
-    }
 }

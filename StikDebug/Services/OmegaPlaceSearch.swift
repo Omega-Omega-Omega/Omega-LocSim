@@ -7,7 +7,7 @@ final class OmegaPlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleter
     @Published private(set) var results: [MKMapItem] = []
     @Published private(set) var isSearching = false
     @Published private(set) var error: String?
-    private let completer = MKLocalSearchCompleter()
+    private var completer: MKLocalSearchCompleter?
     private var search: MKLocalSearch?
     private var debounce: Task<Void, Never>?
     private var requestID = UUID()
@@ -15,15 +15,17 @@ final class OmegaPlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleter
     private var isResolving = false
     private var region: MKCoordinateRegion?
 
-    override init() {
-        super.init()
-        completer.delegate = self
-        completer.resultTypes = [.address, .pointOfInterest]
-    }
-
     func update(_ text: String, region: MKCoordinateRegion?) {
+        let next = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if next == query && !next.isEmpty { return }
+        // Keep matching rows visible during the debounce, but disable them until
+        // the matching response arrives. Avoid a blank flash with every keystroke.
+        let stillRelevant = next.isEmpty ? [] : suggestions.filter {
+            $0.title.localizedCaseInsensitiveContains(next) || $0.subtitle.localizedCaseInsensitiveContains(next)
+        }
         cancel()
-        query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        suggestions = stillRelevant
+        query = next
         self.region = region
         guard !query.isEmpty else { return }
         isSearching = true
@@ -31,23 +33,29 @@ final class OmegaPlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleter
         debounce = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled, let self, self.requestID == id else { return }
-            if let region { self.completer.region = region }
-            self.completer.queryFragment = self.query
+            // Each debounced query owns its delegate. A delayed callback for
+            // the previous query can never replace newer rows or submitted results.
+            let request = MKLocalSearchCompleter()
+            self.completer = request
+            request.delegate = self
+            request.resultTypes = [.address, .pointOfInterest]
+            if let region { request.region = region }
+            request.queryFragment = self.query
         }
     }
 
     nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
         Task { @MainActor [weak self] in
-            guard let self, !self.query.isEmpty, !self.isResolving, completer.queryFragment == self.query else { return }
+            guard let self, completer === self.completer, !self.isResolving, !self.query.isEmpty else { return }
             self.suggestions = Array(completer.results.prefix(12))
             self.isSearching = false
-            self.error = nil
+            self.error = self.suggestions.isEmpty ? "No suggestions. Tap Search for more results." : nil
         }
     }
 
     nonisolated func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
         Task { @MainActor [weak self] in
-            guard let self, !self.query.isEmpty, !self.isResolving, completer.queryFragment == self.query else { return }
+            guard let self, completer === self.completer, !self.isResolving, !self.query.isEmpty else { return }
             self.isSearching = false
             self.error = "Suggestions are unavailable. Tap Search to try this place."
         }
@@ -67,15 +75,21 @@ final class OmegaPlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleter
         suggestions = []
     }
 
+    private func stopCompleting() {
+        completer?.delegate = nil
+        completer?.cancel()
+        completer = nil
+    }
+
     func cancel() {
         requestID = UUID()
-        debounce?.cancel(); search?.cancel(); completer.cancel()
+        debounce?.cancel(); search?.cancel(); stopCompleting()
         suggestions = []; results = []; error = nil; isSearching = false
         query = ""; isResolving = false
     }
 
     private func perform(_ request: MKLocalSearch.Request) async -> [MKMapItem]? {
-        search?.cancel(); completer.cancel(); debounce?.cancel()
+        search?.cancel(); stopCompleting(); debounce?.cancel()
         isResolving = true
         let id = UUID(); requestID = id
         if let region { request.region = region }

@@ -1,4 +1,27 @@
-# Omega LocSim 3.3.1 implementation and validation
+# Omega LocSim implementation and validation
+
+## 3.5.0 build 13 · December 13, 2026
+
+The original SwiftUI map, MapKit planner and playback session remain in place. The shared material, heading, signal and route drawing components live in `OmegaMapElements.swift`. `OmegaMotion.swift` defines the camera, content, press, and accessibility behaviors. The map keeps draft options in its existing sheet. Route requests are tied to their route IDs across Go and edits. [Road data](ROAD-DATA.md) describes offline matching, Overpass fallback, licensing and regeneration.
+
+### Reproduce Mac checks
+
+- Run `bash scripts/test-engine.sh` on macOS with the Xcode toolchain. The script builds a temporary Swift package using the shipped Arizona index. The public suite passed **144 checks** (137 XCTest and 7 Swift Testing).
+- Run `bash scripts/build-simulator-review.sh` to compile the actual map UI and engine with transport and device setup substitutes. This prints a disposable app path. The script injects its scenarios only into the temporary copy. Select a booted iOS simulator by its UUID.
+- In the commands below, replace `SIMULATOR_UUID` with the simulator UUID. Wait for `complete` and `allPassed` to be true in the report before launching another scenario.
+
+```sh
+sim=SIMULATOR_UUID
+app=com.omega.locsim.designreview
+xcrun simctl install "$sim" "$(bash scripts/build-simulator-review.sh)"
+xcrun simctl launch --terminate-running-process "$sim" "$app" --seed --motion-autotest
+data="$(xcrun simctl get_app_container "$sim" "$app" data)"
+cat "$data/Documents/motion-review.json"
+```
+
+Add `--reduce-motion` to exercise the app's reduced-motion branch. Use `--seed --arizona --road-demo` in place of the motion arguments for a MapKit route on Camelback Road. This second case requires working MapKit directions, uses local road data, and writes `roads-review.json`. Both reports belong to the preview sandbox. Check the modification time on reruns.
+
+The simulator uses mock location delivery, keep-alives and settings. A successful build or test cannot verify system location delivery, pairing, signing, or background execution on a physical device. No phone was accessed for this revision.
 
 ## 3.3.1 build 10 — progressive road-data recovery
 

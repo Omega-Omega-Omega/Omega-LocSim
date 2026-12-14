@@ -10,9 +10,17 @@ final class LocationSimulationSession: ObservableObject {
     @Published private(set) var isActive = false
     @Published private(set) var coordinate: CLLocationCoordinate2D?
     @Published private(set) var routeCoordinates: [CLLocationCoordinate2D]?
-    @Published private(set) var playbackState = PlaybackState.idle
+    @Published private(set) var playbackState = PlaybackState.idle {
+        didSet {
+            if oldValue != playbackState { arrivedAt = playbackState == .arrived ? wallNow() : nil }
+        }
+    }
+    /// The arrival card keeps this time while the final point is held.
+    private(set) var arrivedAt: Date?
     @Published private(set) var playbackError: String?
-    @Published private(set) var traveled = 0.0
+    @Published private(set) var traveled = 0.0 {
+        didSet { remainingPath = nil }
+    }
     @Published var speedMetersPerSecond = 13.4112 {
         didSet { refreshArrivalAdjustment() }
     }
@@ -29,12 +37,18 @@ final class LocationSimulationSession: ObservableObject {
 
     private var adjustedSpeedMultiplier = 1.0
     private var greenLightIDs = Set<UUID>()
-    private var currentWaitLightID: UUID?
+    private var reachedLightIDs = Set<UUID>()
+    private var currentLight: TrafficLightDecision?
     private var lastTransportSeconds = 0.0
     private let replanEditedRoute: @MainActor ([SimulationStop]) async throws -> PlannedRoute
 
-    private var timingEvents: [RouteTimingEvent] = []
-    private var nextTimingEvent = 0
+    private var futureRedLights: [TrafficLightDecision]?
+    private var timingEvents: [RouteTimingEvent] = [] {
+        didSet { futureRedLights = nil }
+    }
+    private var nextTimingEvent = 0 {
+        didSet { futureRedLights = nil }
+    }
     private var pendingMovementDistance: Double?
     private struct PendingRoadMetadata {
         var route: PlannedRoute
@@ -43,6 +57,7 @@ final class LocationSimulationSession: ObservableObject {
     private var pendingRoadMetadata: PendingRoadMetadata?
     private var roadSpeedProfile = RouteSpeedProfile(segments: [], length: 0)
     private var waitClock: TimeInterval?
+    private var movementResumedAt: TimeInterval?
     private let monotonicNow: @MainActor () -> TimeInterval
     private let wallNow: @MainActor () -> Date
 
@@ -50,8 +65,10 @@ final class LocationSimulationSession: ObservableObject {
     private var resumeTask: Task<Void, Never>?
     private var holdTask: Task<Void, Never>?
     private var geometry = RouteGeometry([])
+    private var remainingPath: [CLLocationCoordinate2D]?
     private var routeID: UUID?
     private var actionID = UUID()
+    private var editCommitID: UUID?
     private var pauseRevision = 0
     private var settlingPauseCount = 0
     private var transportWaiters: [CheckedContinuation<Void, Never>] = []
@@ -139,6 +156,7 @@ final class LocationSimulationSession: ObservableObject {
 
     private func beginAction() -> UUID {
         actionID = UUID()
+        editCommitID = nil
         pausePlayback()
         stopHolding()
         pauseResending()
@@ -147,6 +165,10 @@ final class LocationSimulationSession: ObservableObject {
 
     @discardableResult
     func setStationary(_ point: CLLocationCoordinate2D) async -> Bool {
+        guard CLLocationCoordinate2DIsValid(point) else {
+            playbackError = "Choose a valid location on the map."
+            return false
+        }
         let id = beginAction()
         guard let result = await transmit(point, valid: { self.actionID == id }), actionID == id else { return false }
         guard result.code == 0 else {
@@ -163,8 +185,8 @@ final class LocationSimulationSession: ObservableObject {
     /// leaves the original route/progress paused and lets the UI retain its draft.
     @discardableResult
     func play(_ route: PlannedRoute, preservingCurrentWait: Bool = false) async -> Bool {
-        guard route.coordinates.count > 1, let first = route.coordinates.first else {
-            playbackError = "Choose a route with a starting location and a destination."
+        guard let newGeometry = route.playableGeometry, let first = route.coordinates.first else {
+            playbackError = "Choose two different locations for your route."
             return false
         }
         let id = beginAction()
@@ -175,19 +197,19 @@ final class LocationSimulationSession: ObservableObject {
             holdPosition(); return false
         }
         let retainedWait = preservingCurrentWait ? currentWait : nil
-        let retainedLightID = preservingCurrentWait ? currentWaitLightID : nil
-        greenLightIDs = []; currentWaitLightID = nil; lastTransportSeconds = result.seconds
+        let retainedLight = preservingCurrentWait ? currentLight : nil
+        greenLightIDs = []; reachedLightIDs = []; currentLight = nil; lastTransportSeconds = result.seconds
         plannedRoute = route
-        geometry = RouteGeometry(route.coordinates)
+        geometry = newGeometry
         roadSpeedProfile = RouteSpeedProfile(segments: route.speedSegments, length: geometry.length)
         traveled = 0
-        timingEvents = route.timingEvents
+        timingEvents = route.timingEvents(upTo: geometry.length)
         nextTimingEvent = 0
         currentWait = nil; waitClock = nil
         _ = startRoute(at: first, coordinates: route.coordinates)
         playbackState = .paused
         let departureDelay = route.waitingUntilDeparture(at: wallNow())
-        if let retainedWait { currentWaitLightID = retainedLightID; beginWait(retainedWait.kind, seconds: retainedWait.remainingSeconds) }
+        if let retainedWait { currentLight = retainedLight; beginWait(retainedWait.kind, seconds: retainedWait.remainingSeconds) }
         else if departureDelay > 0 { beginWait(.departure, seconds: departureDelay) }
         refreshArrivalAdjustment()
         if pauseRevision == requestedPauseRevision { resumePlayback() }
@@ -204,17 +226,37 @@ final class LocationSimulationSession: ObservableObject {
             playbackError = "This route changed while you were editing. Open Edit Route again."
             return false
         }
+        guard !Task.isCancelled else { return false }
         let wasPlaying = playbackState == .playing
         let oldLoop = playbackTask
         let id = beginAction()
         let requestedPauseRevision = pauseRevision
-        settlingPauseCount += 1
-        defer { settlingPauseCount -= 1 }
+        editCommitID = id
+        defer {
+            // A newer Go, End or Restore owns its own lifecycle. An older
+            // pending directions request must never block that new action.
+            if editCommitID == id {
+                editCommitID = nil
+                if wasPlaying && pauseRevision == requestedPauseRevision {
+                    resumePlayback(clearError: false)
+                } else {
+                    holdPosition()
+                }
+            }
+        }
         await oldLoop?.value
         await waitForTransport()
-        guard actionID == id, plannedRoute?.id == originalID, let point = coordinate else { return false }
-        let completedIDs = Set(zip(plannedRoute!.stops.dropFirst(), plannedRoute!.stopDistances)
-            .filter { $0.1 <= traveled + 0.000_001 }.map { $0.0.id })
+        guard actionID == id, !Task.isCancelled, let original = plannedRoute,
+              original.id == originalID, let point = coordinate else { return false }
+        // A replaced pin keeps its row ID. Reaching the old address while
+        // editing does not mean the new address has already been visited.
+        let completedIDs = Set(zip(original.stops.dropFirst(), original.stopDistances)
+            .filter { stop, distance in
+                guard distance <= traveled + 0.000_001 else { return false }
+                guard let changed = draft.stops.first(where: { $0.id == stop.id }) else { return true }
+                return changed.coordinate.latitude == stop.coordinate.latitude
+                    && changed.coordinate.longitude == stop.coordinate.longitude
+            }.map { $0.0.id })
         var replacement: PlannedRoute
         if let rebased = draft.rebased(at: point, omittingStopIDs: completedIDs) {
             replacement = rebased
@@ -222,49 +264,54 @@ final class LocationSimulationSession: ObservableObject {
             let futureStops = draft.stops.dropFirst().filter { !completedIDs.contains($0.id) }
             guard !futureStops.isEmpty else {
                 playbackError = "All remaining stops were completed while editing. Add a destination to continue."
-                holdPosition()
                 return false
             }
+            holdPosition()
             do {
                 replacement = try await replanEditedRoute([SimulationStop(title: "Simulated Location", coordinate: point)] + futureStops)
+                replacement.roadSampleSeed = original.roadSampleSeed ?? original.id
                 replacement.departureDate = draft.departureDate
                 replacement.arrivalDate = draft.arrivalDate
             } catch {
-                guard actionID == id else { return false }
-                // End the temporary commit lock before resuming the original trip.
-                settlingPauseCount -= 1
-                if wasPlaying && pauseRevision == requestedPauseRevision { resumePlayback(clearError: false) }
-                settlingPauseCount += 1
+                guard actionID == id, !Task.isCancelled else { return false }
                 playbackError = "Could not update this route. Your previous route is unchanged. Try again."
                 return false
             }
         }
-        guard actionID == id, plannedRoute?.id == originalID else { return false }
-        if Task.isCancelled {
-            settlingPauseCount -= 1
-            if wasPlaying && pauseRevision == requestedPauseRevision { resumePlayback(clearError: false) }
-            settlingPauseCount += 1
+        guard !Task.isCancelled, actionID == id, plannedRoute?.id == originalID else { return false }
+        guard let newGeometry = replacement.playableGeometry else {
+            playbackError = "Choose a different destination. Your previous route is unchanged."
             return false
         }
         // Skip/Leave Now remains authoritative even while a road replan awaits.
         let retainedWait = currentWait
-        let retainedWaitLightID = currentWaitLightID
+        let retainedLight = currentLight
+        // The route may be waiting at a signal at the exact location of a
+        // visit. That stop is already behind the editor's anchor but its
+        // countdown still needs to run once after the signal clears.
+        let queuedVisits = timingEvents.dropFirst(nextTimingEvent).compactMap { event -> RouteTimingEvent? in
+            guard case .stop = event.kind, event.distance <= traveled + 0.000_001 else { return nil }
+            return RouteTimingEvent(distance: 0, kind: event.kind, seconds: event.seconds)
+        }
+        greenLightIDs.formIntersection(replacement.trafficLights.map(\.id))
+        reachedLightIDs = []
         plannedRoute = replacement
-        geometry = RouteGeometry(replacement.coordinates)
+        geometry = newGeometry
         roadSpeedProfile = RouteSpeedProfile(segments: replacement.speedSegments, length: geometry.length)
         traveled = 0
-        timingEvents = replacement.timingEvents
+        timingEvents = queuedVisits + replacement.timingEvents(upTo: geometry.length)
+        for index in timingEvents.indices {
+            if let light = timingEvents[index].trafficLightID, greenLightIDs.contains(light) {
+                timingEvents[index].seconds = 0
+            }
+        }
         nextTimingEvent = 0
         pendingRoadMetadata = nil
-        currentWait = retainedWait; currentWaitLightID = retainedWaitLightID; waitClock = nil
+        currentWait = retainedWait; currentLight = retainedLight; waitClock = nil
         _ = startRoute(at: point, coordinates: replacement.coordinates)
         playbackState = .paused
         playbackError = nil
         refreshArrivalAdjustment()
-        settlingPauseCount -= 1
-        if wasPlaying && pauseRevision == requestedPauseRevision { resumePlayback() }
-        else { holdPosition() }
-        settlingPauseCount += 1
         return true
     }
 
@@ -298,33 +345,43 @@ final class LocationSimulationSession: ObservableObject {
     }
 
     func resumePlayback(clearError: Bool = true) {
-        guard settlingPauseCount == 0, plannedRoute != nil, playbackState != .playing, playbackState != .arrived else { return }
+        guard settlingPauseCount == 0, editCommitID == nil, plannedRoute != nil,
+              playbackState != .playing, playbackState != .arrived else { return }
         stopHolding()
         resumeTask?.cancel()
+        // Go and Resume should not render an intermediate Paused frame when
+        // nothing needs to drain. The slower path still serializes bridge work.
+        if !isSendingLocation, pendingMovementDistance == nil {
+            beginMovement(clearError: clearError)
+            return
+        }
         let id = actionID
         resumeTask = Task { @MainActor in
             await waitForTransport()
             guard !Task.isCancelled, actionID == id, plannedRoute != nil else { return }
-            if clearError { playbackError = nil }
-            playbackState = .playing
-            refreshArrivalAdjustment()
-            if currentWait != nil { waitClock = monotonicNow(); holdPosition() }
-            startPlaybackLoop()
+            beginMovement(clearError: clearError)
         }
+    }
+
+    private func beginMovement(clearError: Bool) {
+        if clearError, playbackError != nil { playbackError = nil }
+        playbackState = .playing
+        refreshArrivalAdjustment()
+        if currentWait != nil { waitClock = monotonicNow(); holdPosition() }
+        startPlaybackLoop()
     }
 
     private func startPlaybackLoop() {
         let activeRouteID = routeID
+        movementResumedAt = nil
         playbackTask = Task { @MainActor in
             var transportSeconds = 0.0
             while !Task.isCancelled, playbackState == .playing {
                 let sleepStarted = monotonicNow()
                 do { try await Task.sleep(for: .seconds(tickInterval)) } catch { return }
                 guard !Task.isCancelled, routeID == activeRouteID else { return }
-                let wasWaiting = currentWait != nil
-                settleWait()
-                refreshArrivalAdjustment()
-                if wasWaiting {
+                if currentWait != nil {
+                    refreshArrivalAdjustment()
                     // Waiting time never becomes movement, even after an interrupted
                     // timer or a slow hold transmission. Pause freezes this countdown.
                     transportSeconds = 0
@@ -337,7 +394,12 @@ final class LocationSimulationSession: ObservableObject {
                 if traveled >= geometry.length {
                     playbackState = .arrived; holdPosition(); return
                 }
-                let scheduledSeconds = max(0, monotonicNow() - sleepStarted)
+                // Recompute deadline pressure after movement is accepted,
+                // not while elapsed time is already clocked but the same
+                // distance has yet to be advanced. An early skip partway
+                // through this tick can only move for its remaining fraction.
+                let scheduledSeconds = max(0, monotonicNow() - max(sleepStarted, movementResumedAt ?? sleepStarted))
+                movementResumedAt = nil
                 // Only unexpected scheduling gaps are capped. A slow, active device
                 // transmission contributes its full measured duration to the next step.
                 let elapsed = transportSeconds + min(scheduledSeconds, tickInterval * 2)
@@ -398,7 +460,8 @@ final class LocationSimulationSession: ObservableObject {
         let event = timingEvents[nextTimingEvent]
         guard event.distance <= traveled + 0.000_001 else { return false }
         nextTimingEvent += 1
-        currentWaitLightID = event.trafficLightID
+        currentLight = event.trafficLight
+        if let light = currentLight { reachedLightIDs.insert(light.id) }
         beginWait(event.kind, seconds: event.seconds)
         return true
     }
@@ -409,7 +472,7 @@ final class LocationSimulationSession: ObservableObject {
         wait.remainingSeconds = max(0, wait.remainingSeconds - max(0, now - last))
         waitClock = now
         if wait.remainingSeconds <= 0 {
-            currentWait = nil; waitClock = nil; currentWaitLightID = nil
+            currentWait = nil; waitClock = nil; currentLight = nil
             if playbackState == .playing { stopHolding() }
         } else { currentWait = wait }
     }
@@ -419,9 +482,16 @@ final class LocationSimulationSession: ObservableObject {
     /// Skip only the current wait. A paused route stays paused until Resume.
     func skipCurrentWait() {
         guard currentWait != nil else { return }
-        currentWait = nil; waitClock = nil; currentWaitLightID = nil
+        releaseCurrentWait()
         refreshArrivalAdjustment()
-        if playbackState == .playing { stopHolding() }
+    }
+
+    private func releaseCurrentWait() {
+        currentWait = nil; waitClock = nil; currentLight = nil
+        if playbackState == .playing {
+            movementResumedAt = monotonicNow()
+            stopHolding()
+        }
     }
 
     private var arrivalMaximumSpeed: Double {
@@ -446,22 +516,61 @@ final class LocationSimulationSession: ObservableObject {
         return min(arrivalMaximumSpeed, max(0, base.isFinite ? base : 0) * adjustedSpeedMultiplier)
     }
 
+    /// Raw road pace, before any Arrive By adjustment. A gap uses the selected
+    /// fallback speed and must never be presented as a known speed limit.
+    var currentRoadSegment: RouteSpeedSegment? {
+        roadSpeedProfile.segment(at: traveled)
+    }
+
+    /// The same red lights used in the live ETA. Cache until a wait is
+    /// reached or timing changes, not on every position or camera update.
+    var plannedRedLights: [TrafficLightDecision] {
+        if futureRedLights == nil {
+            futureRedLights = timingEvents.dropFirst(nextTimingEvent).compactMap { event in
+                guard event.seconds > 0, var light = event.trafficLight else { return nil }
+                light.delaySeconds = event.seconds
+                return light
+            }
+        }
+        let future = futureRedLights ?? []
+        guard var current = currentLight, let wait = currentWait, wait.kind == .trafficLight else { return future }
+        current.distance = traveled
+        current.delaySeconds = wait.remainingSeconds
+        return [current] + future
+    }
+
+    /// Meters to the next actual wait, excluding signals changed by Arrive By.
+    var nextRedLightDistance: Double? {
+        if currentWait?.kind == .trafficLight { return 0 }
+        let next = timingEvents.dropFirst(nextTimingEvent).first { $0.trafficLightID != nil && $0.seconds > 0 }
+        return next.map { max(0, $0.distance - traveled) }
+    }
+
+    /// Keep the highlighted path anchored at the last accepted dot. Changing
+    /// the camera, opening a sheet or waiting at a light reuses this snapshot.
+    var remainingRouteCoordinates: [CLLocationCoordinate2D] {
+        if let remainingPath { return remainingPath }
+        let path = geometry.remainingCoordinates(from: traveled)
+        remainingPath = path
+        return path
+    }
+
     private func refreshArrivalAdjustment() {
+        settleWait()
         guard let deadline = plannedRoute?.arrivalDate else {
-            arrivalAdjustment = nil; adjustedSpeedMultiplier = 1
+            if arrivalAdjustment != nil { arrivalAdjustment = nil }
+            adjustedSpeedMultiplier = 1
             return
         }
-        settleWait()
         var fixedWait = currentWait?.kind == .trafficLight ? 0 : currentWait?.remainingSeconds ?? 0
         var lights: [(index: Int?, id: UUID, seconds: Double)] = []
-        if currentWait?.kind == .trafficLight, let lightID = currentWaitLightID {
-            lights.append((nil, lightID, currentWait!.remainingSeconds))
+        if let wait = currentWait, wait.kind == .trafficLight, let light = currentLight {
+            lights.append((nil, light.id, wait.remainingSeconds))
         }
-        for index in timingEvents.indices where index >= nextTimingEvent {
+        for index in nextTimingEvent..<timingEvents.count {
             let event = timingEvents[index]
             if let lightID = event.trafficLightID {
-                if greenLightIDs.contains(lightID) { timingEvents[index].seconds = 0 }
-                else if event.seconds > 0 { lights.append((index, lightID, event.seconds)) }
+                if event.seconds > 0 { lights.append((index, lightID, event.seconds)) }
             } else { fixedWait += event.seconds }
         }
         // Reserve the last observed bridge latency and a playback tick. This
@@ -473,10 +582,7 @@ final class LocationSimulationSession: ObservableObject {
             let light = lights[index]
             greenLightIDs.insert(light.id)
             if let eventIndex = light.index { timingEvents[eventIndex].seconds = 0 }
-            else {
-                currentWait = nil; currentWaitLightID = nil; waitClock = nil
-                if playbackState == .playing { stopHolding() }
-            }
+            else { releaseCurrentWait() }
         }
         adjustedSpeedMultiplier = plan.speedMultiplier
         let warning: String?
@@ -485,8 +591,9 @@ final class LocationSimulationSession: ObservableObject {
         } else if playbackState == .paused {
             warning = "Paused. Resume to keep this arrival time."
         } else { warning = nil }
-        arrivalAdjustment = ArrivalAdjustment(speedMultiplier: plan.speedMultiplier,
+        let adjustment = ArrivalAdjustment(speedMultiplier: plan.speedMultiplier,
             skippedTrafficLightCount: greenLightIDs.count, isFeasible: plan.isFeasible, warning: warning)
+        if arrivalAdjustment != adjustment { arrivalAdjustment = adjustment }
     }
 
     /// Metadata is optional and may arrive after Go. Identity prevents an old
@@ -507,14 +614,29 @@ final class LocationSimulationSession: ObservableObject {
                 clearCurrentTrafficLight: clearCurrentTrafficLight || (pendingRoadMetadata?.clearCurrentTrafficLight ?? false))
             return true
         }
+        // A progressive provider may return its final callback's exact value.
+        // Skip the duplicate publication and profile rebuild, not an explicit
+        // change to a current wait.
+        if !clearCurrentTrafficLight, route.speedSegments == metadataRoute.speedSegments,
+           route.trafficLights == metadataRoute.trafficLights { return true }
         route.speedSegments = metadataRoute.speedSegments
-        // Progressive Overpass batches rebuild their value objects. Keep the
-        // identity of an already known intersection so a green decision is not
-        // lost or counted twice when later road details arrive.
-        let knownLights = route.trafficLights
-        route.trafficLights = metadataRoute.trafficLights.map { light in
-            guard let known = knownLights.first(where: { abs($0.distance - light.distance) < 2 }) else { return light }
-            return TrafficLightDecision(id: known.id, distance: light.distance, delaySeconds: light.delaySeconds)
+        // Prefer stable IDs. For batches using different IDs, pair the old
+        // and new positions once in route order. This avoids a quadratic
+        // scan and prevents a new light from stealing a known green's ID.
+        let incoming = metadataRoute.trafficLights.filter { $0.distance.isFinite }.sorted { $0.distance < $1.distance }
+        let stableIDs = Set(route.trafficLights.map(\.id)).intersection(incoming.map(\.id))
+        let knownLights = route.trafficLights.filter {
+            $0.distance.isFinite && !stableIDs.contains($0.id)
+        }.sorted { $0.distance < $1.distance }
+        var index = 0
+        route.trafficLights = incoming.map { light in
+            guard !stableIDs.contains(light.id) else { return light }
+            while index < knownLights.count, knownLights[index].distance <= light.distance - 2 { index += 1 }
+            guard index < knownLights.count, abs(knownLights[index].distance - light.distance) < 2 else { return light }
+            defer { index += 1 }
+            return TrafficLightDecision(id: knownLights[index].id, distance: light.distance,
+                                        delaySeconds: light.delaySeconds, sourceNode: light.sourceNode,
+                                        sourceVisit: light.sourceVisit)
         }
         plannedRoute = route
         roadSpeedProfile = RouteSpeedProfile(segments: route.speedSegments, length: geometry.length)
@@ -522,8 +644,9 @@ final class LocationSimulationSession: ObservableObject {
             if case .stop = $0.kind { return true }
             return false
         }
-        let futureLights = route.timingEvents.filter { event in
-            event.kind == .trafficLight && event.distance > traveled + 0.000_001
+        let futureLights = route.timingEvents(upTo: geometry.length).filter { event in
+            guard let id = event.trafficLightID, !reachedLightIDs.contains(id) else { return false }
+            return event.distance > traveled + 0.000_001
         }.map { event in
             var event = event
             if let id = event.trafficLightID, greenLightIDs.contains(id) { event.seconds = 0 }
@@ -590,7 +713,7 @@ final class LocationSimulationSession: ObservableObject {
         timingEvents = []; nextTimingEvent = 0; currentWait = nil; waitClock = nil
         pendingRoadMetadata = nil
         roadSpeedProfile = RouteSpeedProfile(segments: [], length: 0)
-        greenLightIDs = []; currentWaitLightID = nil; arrivalAdjustment = nil; adjustedSpeedMultiplier = 1
+        greenLightIDs = []; reachedLightIDs = []; currentLight = nil; arrivalAdjustment = nil; adjustedSpeedMultiplier = 1
     }
 
     private func finishRestoration() {
@@ -605,12 +728,13 @@ final class LocationSimulationSession: ObservableObject {
 
     var remainingStops: [SimulationStop] {
         guard let route = plannedRoute else { return [] }
-        return zip(route.stops.dropFirst(), route.stopDistances).filter { $0.1 > traveled }.map { $0.0 }
+        return zip(route.stops.dropFirst(), route.stopDistances).filter { $0.1 > traveled + 0.000_001 }.map { $0.0 }
     }
     var remainingDistance: Double { max(0, geometry.length - traveled) }
 
     // Preserve upstream lifecycle entry points used by external location actions.
     func start(at coordinate: CLLocationCoordinate2D) {
+        // Each publication is also a receipt for an accepted hold refresh.
         self.coordinate = coordinate
         if !isActive {
             isActive = true

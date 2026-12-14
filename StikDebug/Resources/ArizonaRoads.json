@@ -1,0 +1,17 @@
+{
+  "database": "Arizona speed limits and traffic lights",
+  "format": "OMROAD01",
+  "attribution": "© OpenStreetMap contributors",
+  "copyright": "https://www.openstreetmap.org/copyright",
+  "license": "ODbL-1.0",
+  "licenseURL": "https://opendatacommons.org/licenses/odbl/1-0/",
+  "source": "https://download.geofabrik.de/north-america/us/arizona.html",
+  "sourceTimestamp": "2026-12-13T21:20:59Z",
+  "sourceSHA256": "be90e0dbce198e29cb14b6627fbda782ea208ef6e56ed94e92aa677adfaced1b",
+  "tiles": 83256,
+  "ways": 546392,
+  "waysWithLimits": 193703,
+  "signals": 11599,
+  "databaseSHA256": "ed7a1271f1602f566fd1d004628ab2f0ec82138e3ecf63b643869b60a07cbc3c",
+  "generator": "scripts/build-road-index.py"
+}

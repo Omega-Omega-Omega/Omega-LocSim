@@ -194,6 +194,126 @@ final class SimulationTimingTests: XCTestCase {
         XCTAssertEqual(planned.duration(atSpeed: 10, useRoadSpeeds: false), planned.distance / 10, accuracy: 0.00001)
     }
 
+    func testIndexedProfileMatchesIndependentIntegrationOverLongRoutesAndCaps() {
+        // Thousands of short segments with gaps, in reverse order.
+        let pieces = (0..<2_000).map { index -> RouteSpeedSegment in
+            let start = Double(index * 50)
+            return .init(startDistance: start, endDistance: start + 30, metersPerSecond: Double(5 + index % 26))
+        }
+        let profile = RouteSpeedProfile(segments: pieces.reversed(), length: 100_000)
+        for (start, end) in [(0.0, 100_000.0), (23, 81_731), (38, 49), (78_200, 78_225), (99_950, 100_000)] {
+            for multiplier in [1.0, 2.5, 100.0] {
+                var expected = 0.0, gap = end - start
+                for segment in pieces {
+                    let overlap = max(0, min(end, segment.endDistance) - max(start, segment.startDistance))
+                    gap -= overlap
+                    expected += overlap / min(50, segment.metersPerSecond * multiplier)
+                }
+                expected += gap / min(50, 12 * multiplier)
+                let actual = profile.duration(from: start, to: end, fallbackSpeed: 12,
+                                              multiplier: multiplier, maximumSpeed: 50)
+                XCTAssertEqual(actual, expected, accuracy: 1e-7)
+                XCTAssertEqual(profile.advance(from: start, seconds: actual, upTo: 100_000, fallbackSpeed: 12,
+                                               multiplier: multiplier, maximumSpeed: 50), end, accuracy: 1e-6)
+            }
+        }
+    }
+
+    func testArriveByUsesClosedFormWhenNoRoadExceedsSimulationCeiling() {
+        var probes = 0
+        let plan = ArrivalTimingPlan(availableSeconds: 90, fixedWaitSeconds: 10,
+                                     redLightSeconds: [30, 40]) { multiplier in
+            probes += 1
+            return 120 / multiplier
+        }
+        XCTAssertTrue(plan.isFeasible)
+        XCTAssertEqual(plan.speedMultiplier, 1.5, accuracy: 1e-9)
+        XCTAssertEqual(plan.skippedLightIndices, [0, 1])
+        XCTAssertEqual(probes, 2)
+    }
+
+    func testArriveByDoesNotSkipAnotherLightForAnAlreadyElapsedMovementTick() async throws {
+        let interval = 0.2
+        let session = LocationSimulationSession(tickInterval: interval, sender: { _ in 0 })
+        defer { session.stop() }
+        session.speedMetersPerSecond = 1
+        var planned = route()
+        planned.trafficLights = [.init(distance: 0.95, delaySeconds: 5)]
+        // Enough time for the full red, one tick of reserve and a 100 ms margin.
+        planned.arrivalDate = Date().addingTimeInterval(planned.distance + 5 + interval + 0.1)
+        let applied = await session.play(planned)
+        XCTAssertTrue(applied)
+        try await waitUntil { session.traveled > 0 }
+        XCTAssertEqual(session.arrivalAdjustment?.skippedTrafficLightCount, 0)
+        XCTAssertEqual(try XCTUnwrap(session.nextRedLightDistance), 0.95 - session.traveled, accuracy: 1e-8)
+    }
+
+    func testShiftedRoadBatchDoesNotReplayCurrentRedAndDisplaysOnlyUnservedLights() async throws {
+        let session = LocationSimulationSession(tickInterval: 0.01, sender: { _ in 0 })
+        defer { session.stop() }
+        session.speedMetersPerSecond = 100
+        var planned = route()
+        planned.trafficLights = [.init(distance: 0.1, delaySeconds: 60)]
+        let applied = await session.play(planned)
+        XCTAssertTrue(applied)
+        try await waitUntil { session.currentWait?.kind == .trafficLight }
+        _ = await session.pauseAndWait()
+        XCTAssertEqual(session.nextRedLightDistance, 0)
+        let wait = try XCTUnwrap(session.currentWait)
+        let held = session.traveled
+        // A new provider projection moved this intersection slightly forward.
+        planned.trafficLights = [.init(distance: 0.2, delaySeconds: 60, sourceNode: 75, sourceVisit: 1),
+                                 .init(distance: 0.8, delaySeconds: 5, sourceNode: 83, sourceVisit: 0)]
+        planned.speedSegments = [.init(startDistance: 0, endDistance: 0.6, metersPerSecond: 30, isEstimated: true)]
+        XCTAssertTrue(session.applyRoadMetadata(planned))
+        XCTAssertEqual(session.currentWait, wait)
+        XCTAssertEqual(session.currentRoadSegment, planned.speedSegments.first)
+        XCTAssertEqual(session.plannedRoute?.trafficLights.first?.sourceNode, 75)
+        XCTAssertEqual(session.plannedRoute?.trafficLights.first?.sourceVisit, 1)
+        session.skipCurrentWait()
+        XCTAssertEqual(try XCTUnwrap(session.nextRedLightDistance), 0.8 - held, accuracy: 1e-8)
+        XCTAssertEqual(session.remainingDuration, (0.6 - held) / 30 + (planned.distance - 0.6) / 100 + 5, accuracy: 1e-6)
+        session.resumePlayback()
+        try await waitUntil { session.currentWait?.kind == .trafficLight }
+        XCTAssertEqual(session.traveled, 0.8, accuracy: 1e-8)
+        XCTAssertNil(session.currentRoadSegment)
+        session.skipCurrentWait()
+        XCTAssertNil(session.nextRedLightDistance)
+        try await waitUntil { session.playbackState == .arrived }
+    }
+
+    func testLiveRedLightSummaryTracksCountdownSkipDeadlineAndRestore() async throws {
+        var clock = 100.0
+        let now = Date(timeIntervalSince1970: 1_000)
+        let session = LocationSimulationSession(tickInterval: 0.01, monotonicNow: { clock },
+                                                wallNow: { now }, sender: { _ in 0 })
+        defer { session.stop() }
+        var planned = route()
+        planned.trafficLights = [.init(distance: 0, delaySeconds: 30), .init(distance: 0.3, delaySeconds: 0),
+                                 .init(distance: 0.5, delaySeconds: 5), .init(distance: 1, delaySeconds: 45)]
+        let applied = await session.play(planned)
+        XCTAssertTrue(applied)
+        XCTAssertEqual(session.plannedRedLights.map(\.delaySeconds), [30, 5, 45])
+        try await waitUntil { session.currentWait?.kind == .trafficLight }
+        clock += 6
+        try await waitUntil { session.currentWait?.remainingSeconds == 24 }
+        XCTAssertEqual(session.plannedRedLights.map(\.delaySeconds), [24, 5, 45])
+        XCTAssertEqual(session.plannedRedLights.first?.id, planned.trafficLights.first?.id)
+        session.pausePlayback()
+        session.skipCurrentWait()
+        XCTAssertEqual(session.plannedRedLights.map(\.delaySeconds), [5, 45])
+        session.updateArrivalDate(now.addingTimeInterval(10))
+        XCTAssertEqual(session.plannedRedLights.map(\.delaySeconds), [5])
+        XCTAssertEqual(session.plannedRedLights.first?.distance, 0.5)
+        XCTAssertEqual(session.arrivalAdjustment?.skippedTrafficLightCount, 1)
+        session.updateArrivalDate(nil)
+        planned.trafficLights.append(.init(distance: 0.7, delaySeconds: 25))
+        XCTAssertTrue(session.applyRoadMetadata(planned))
+        XCTAssertEqual(session.plannedRedLights.map(\.delaySeconds), [5, 25])
+        await session.restoreRealLocation()
+        XCTAssertTrue(session.plannedRedLights.isEmpty)
+    }
+
     func testLateMetadataPreservesCurrentDwellAndIgnoresPastLightsAndStaleRoute() async throws {
         let session = LocationSimulationSession(tickInterval: 0.01, holdInterval: 1, sender: { _ in 0 })
         defer { session.stop() }

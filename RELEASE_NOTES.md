@@ -1,18 +1,23 @@
-# Omega LocSim 3.3.2 (11)
+# Omega LocSim 3.5.0 (13)
 
-- Smooth sheet transitions, camera following, status changes, and route controls.
-- Keep search-result identity stable as suggestions update.
-- Cancel queued automatic scrolling when you scroll directly or dismiss the sheet.
-- Respect Reduce Motion with fades and no camera animation.
+**This unsigned public build supports pairing-file import.** The separately licensed on-device pairing creator remains in the personal build. Both use `com.omega.locsim`. Installing this release over the personal app replaces it. Sign the IPA before installing.
 
-The public build includes standard pairing-file import and excludes the separately licensed StikPair on-device pairing integration. The personal 3.4.1 build remains separate from this public release. Both use `com.omega.locsim`, so installing the public build replaces an existing personal Omega installation.
+## What's new
 
-The release asset is an unsigned arm64 iPhone/iPad IPA that must be signed before installation. It contains no developer provisioning profile or pairing credentials.
+- Pick a place or saved route from the map. Search accepts coordinates, and a map tap can supply a start, stop or pin.
+- Plan in a single sheet. Swipe up to adjust departure time, speed and lights while ETA and Go remain visible.
+- Follow the blue dot, see the current speed and its source, and skip an upcoming wait once stopped. Edit keeps your playback state. End lets you hold the position or restore the real location.
+- Automatic speed and lights now use a bundled Arizona road index after MapKit returns the path. Late results can update a moving route. The ETA includes simulated red lights and scheduled visits.
+- The new icon has 41 editable vector layers, including a raised navigation lens and a rolled map edge revealing a centered Ω.
 
-Validation: the generic iOS Release build passed. The IPA passed ZIP integrity checks and an extract-and-compare check of every file and its permissions. Its arm64 executable contains no code signature, and the app has no provisioning profile, pairing record, private-key/token payload, StikPair integration, or debug acceptance runner.
+## Coverage and testing
 
-Asset: `omega-locsim-3.3.2-unsigned.ipa` (11,829,844 bytes).
+Arizona data comes from [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) via Geofabrik, licensed under ODbL. Online lookup for missing sections is off by default. Outside coverage, speed estimates and fallback speeds remain available. Signals and limits may be missing. Red phases are simulated. See [road data](https://github.com/Omega-Omega-Omega/Omega-LocSim/blob/v3.5.0/ROAD-DATA.md).
 
-SHA-256: `348d4cb07c8920287ddeb84489a757448022b63527619ff5b588adf08cde733f`.
+The generic iOS Release build and 144 public engine checks passed on the Mac. The iOS 27 simulator exercised route planning, simulated location delivery, playback, editing, timing and restore. No physical-device validation for this version.
 
-No new physical-device or live road-data validation is claimed for this release.
+## Download
+
+`omega-locsim-3.5.0-unsigned.ipa` · 34,148,138 bytes · arm64
+
+SHA-256 `30aa3ec18a76773f5c577152e39711f64c55fd53fb44d8c6a3520674cee26ea0`

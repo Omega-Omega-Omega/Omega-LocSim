@@ -193,7 +193,7 @@ final class RoadMetadataTests: XCTestCase {
         let planner = TrafficLightPlanner(session: session)
         let source = publicShortRoute()
         var updates = 0
-        let result = try await planner.enrich(source, probability: 1, onUpdate: { _ in updates += 1 })
+        let result = try await planner.enrich(source, probability: 1, allowOnline: true, onUpdate: { _ in updates += 1 })
         XCTAssertEqual(fixture.requests.count, 2)
         XCTAssertEqual(updates, 1)
         XCTAssertEqual(result.signalCount, 1)
@@ -214,7 +214,7 @@ final class RoadMetadataTests: XCTestCase {
         XCTAssertFalse(fixture.bodies[0].isEmpty)
         XCTAssertEqual(fixture.bodies[0], fixture.bodies[1], "Only the approved destination may change")
         XCTAssertTrue(decodedQuery(fixture.bodies[0]).contains("[timeout:8]"))
-        _ = try await planner.enrich(source, probability: 1)
+        _ = try await planner.enrich(source, probability: 1, allowOnline: true)
         XCTAssertEqual(fixture.requests.count, 2, "Only a successful decoded response should be reused")
     }
 
@@ -225,12 +225,16 @@ final class RoadMetadataTests: XCTestCase {
         defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
         let planner = TrafficLightPlanner(session: session)
         let source = publicShortRoute()
-        let green = try await planner.enrich(source, probability: 0)
-        let red = try await planner.enrich(source, probability: 1)
+        let green = try await planner.enrich(source, probability: 0, allowOnline: true)
+        let red = try await planner.enrich(source, probability: 1, allowOnline: true)
         XCTAssertEqual(green.signalCount, 1)
+        XCTAssertEqual(green.route.trafficLights.map(\.id), red.route.trafficLights.map(\.id))
         XCTAssertEqual(green.route.trafficLights.first?.delaySeconds, 0)
         XCTAssertTrue((5...90).contains(red.route.trafficLights.first?.delaySeconds ?? 0))
         XCTAssertEqual(green.route.speedSegments, red.route.speedSegments)
+        let noLights = try await planner.enrich(red.route, probability: 1, includeTrafficLights: false, allowOnline: true)
+        XCTAssertEqual(noLights.route.speedSegments, red.route.speedSegments)
+        XCTAssertEqual(noLights.signalCount, 0)
         XCTAssertEqual(fixture.requests.count, 1, "Cache decoded source data, not the previous probability decisions")
     }
 
@@ -240,9 +244,67 @@ final class RoadMetadataTests: XCTestCase {
         let session = RoadMetadataURLProtocol.session(for: fixture)
         defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
         let planner = TrafficLightPlanner(session: session)
-        let result = try await planner.enrich(publicShortRoute(), probability: 1)
+        let result = try await planner.enrich(publicShortRoute(), probability: 1, allowOnline: true)
         XCTAssertEqual(fixture.requests.map { $0.url!.host! }, ["overpass-api.de", "overpass.private.coffee"])
         XCTAssertEqual(result.signalCount, 1)
+    }
+
+    @MainActor
+    func testGreenSliderPreservesSignalForResamplingAfterOnlineCacheExpires() async throws {
+        let fixture = RoadMetadataURLProtocol.Fixture(statuses: [200, 503, 504])
+        let session = RoadMetadataURLProtocol.session(for: fixture)
+        defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
+        var now = Date(timeIntervalSince1970: 10_000)
+        let planner = TrafficLightPlanner(session: session, index: nil, now: { now })
+        let original = try await planner.enrich(publicShortRoute(), probability: 1, allowOnline: true)
+        var route = original.route
+        let red = try XCTUnwrap(route.trafficLights.first)
+        route.clearRedWaits(keepSignals: true)
+        XCTAssertEqual(route.trafficLights.first?.id, red.id)
+        XCTAssertEqual(route.trafficLights.first?.delaySeconds, 0)
+        now += 3_601
+        var updated: TrafficLightDecision?
+        do {
+            _ = try await planner.enrich(route, probability: 1, allowOnline: true) {
+                updated = $0.route.trafficLights.first
+            }
+            XCTFail("A failed refresh should leave a retry pending")
+        } catch {
+            XCTAssertNotNil((error as? RoadMetadataError)?.retryAfter)
+        }
+        XCTAssertEqual(updated, red)
+        route.clearRedWaits(keepSignals: false)
+        XCTAssertTrue(route.trafficLights.isEmpty)
+    }
+
+    @MainActor
+    func testProbabilityChangeAppliesBeforeFailedOnlineRefreshAfterCacheExpires() async throws {
+        let fixture = RoadMetadataURLProtocol.Fixture(statuses: [200, 503, 504])
+        let session = RoadMetadataURLProtocol.session(for: fixture)
+        defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
+        var now = Date(timeIntervalSince1970: 10_000)
+        let planner = TrafficLightPlanner(session: session, now: { now })
+        let original = try await planner.enrich(publicShortRoute(), probability: 1, allowOnline: true)
+        let red = try XCTUnwrap(original.route.trafficLights.first)
+        XCTAssertGreaterThan(red.delaySeconds, 0)
+        let coordinate = try XCTUnwrap(original.signalCoordinates[red.id])
+        XCTAssertEqual(coordinate.longitude, -121.995, accuracy: 0.00001)
+        now += 3_601
+        var updates: [TrafficLightPlanResult] = []
+        do {
+            _ = try await planner.enrich(original.route, probability: 0, allowOnline: true) { value in
+                XCTAssertEqual(fixture.requests.count, 1)
+                updates.append(value)
+            }
+            XCTFail("Expired cache and offline hosts must schedule a retry")
+        } catch {
+            XCTAssertNotNil((error as? RoadMetadataError)?.retryAfter)
+        }
+        XCTAssertEqual(updates.count, 1)
+        XCTAssertEqual(updates.first?.route.trafficLights.first?.id, red.id)
+        XCTAssertEqual(updates.first?.route.trafficLights.first?.delaySeconds, 0)
+        XCTAssertEqual(updates.first?.signalCoordinates[red.id]?.longitude, coordinate.longitude)
+        XCTAssertEqual(updates.first?.route.speedSegments, original.route.speedSegments)
     }
 
     @MainActor
@@ -257,7 +319,7 @@ final class RoadMetadataTests: XCTestCase {
         for expectedDelay in [30.0, 30, 1] {
             if expectedDelay == 1 { now += 29 }
             do {
-                _ = try await planner.enrich(source, probability: 1, onUpdate: { _ in XCTFail("Failed metadata was published") })
+                _ = try await planner.enrich(source, probability: 1, allowOnline: true, onUpdate: { _ in XCTFail("Failed metadata was published") })
                 XCTFail("Both providers are unavailable")
             } catch let error as RoadMetadataError {
                 XCTAssertEqual(error.retryAfter ?? -1, expectedDelay, accuracy: 0.001)
@@ -267,7 +329,7 @@ final class RoadMetadataTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 2, "Bounded fixture failures must return without an internal retry sleep")
         XCTAssertEqual(fixture.requests.map { $0.url!.host! }, ["overpass-api.de", "overpass.private.coffee"])
         now += 2
-        let result = try await planner.enrich(source, probability: 1)
+        let result = try await planner.enrich(source, probability: 1, allowOnline: true)
         XCTAssertEqual(result.signalCount, 1)
         XCTAssertEqual(fixture.requests.count, 3)
         XCTAssertEqual(fixture.requests.last?.url?.host, "overpass-api.de")
@@ -280,7 +342,7 @@ final class RoadMetadataTests: XCTestCase {
         defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
         let planner = TrafficLightPlanner(session: session)
         do {
-            _ = try await planner.enrich(publicShortRoute(), probability: 1)
+            _ = try await planner.enrich(publicShortRoute(), probability: 1, allowOnline: true)
             XCTFail("A rejected request should fail")
         } catch {
             XCTAssertTrue(error is RoadMetadataError)
@@ -299,7 +361,7 @@ final class RoadMetadataTests: XCTestCase {
         var updates = 0
         var task: Task<TrafficLightPlanResult, Error>?
         task = Task {
-            try await planner.enrich(source, probability: 1, onUpdate: { _ in
+            try await planner.enrich(source, probability: 1, allowOnline: true, onUpdate: { _ in
                 updates += 1
                 task?.cancel()
             })
@@ -319,7 +381,7 @@ final class RoadMetadataTests: XCTestCase {
         let source = route([.init(latitude: 37, longitude: -122), .init(latitude: 37, longitude: -121.965)])
         var updates: [TrafficLightPlanResult] = []
         do {
-            _ = try await planner.enrich(source, probability: 1, onUpdate: { updates.append($0) })
+            _ = try await planner.enrich(source, probability: 1, allowOnline: true, onUpdate: { updates.append($0) })
             XCTFail("The later failed chunk should end enrichment")
         } catch {
             XCTAssertTrue(error is RoadMetadataError)
@@ -348,7 +410,7 @@ final class RoadMetadataTests: XCTestCase {
         let source = route([.init(latitude: 37, longitude: -122), .init(latitude: 37, longitude: -121.9)])
         let geometry = RouteGeometry(source.coordinates)
         var updates = 0
-        _ = try await planner.enrich(source, probability: 1, onUpdate: { _ in updates += 1 })
+        _ = try await planner.enrich(source, probability: 1, allowOnline: true, onUpdate: { _ in updates += 1 })
         XCTAssertEqual(fixture.requests.count, 3)
         XCTAssertEqual(updates, 3)
         for (index, distance) in [1_500.0, 7_500, geometry.length].enumerated() {
@@ -366,10 +428,10 @@ final class RoadMetadataTests: XCTestCase {
             defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
             let planner = TrafficLightPlanner(session: session)
             let source = publicShortRoute()
-            let result = try await planner.enrich(source, probability: 1)
+            let result = try await planner.enrich(source, probability: 1, allowOnline: true)
             XCTAssertEqual(result.signalCount, 1)
             XCTAssertEqual(fixture.requests.map { $0.url!.host! }, ["overpass-api.de", "overpass.private.coffee"])
-            let cached = try await planner.enrich(source, probability: 1)
+            let cached = try await planner.enrich(source, probability: 1, allowOnline: true)
             XCTAssertEqual(cached.signalCount, 1)
             XCTAssertEqual(fixture.requests.count, 2)
         }
@@ -384,14 +446,14 @@ final class RoadMetadataTests: XCTestCase {
         let planner = TrafficLightPlanner(session: session, now: { now })
         var updates: [TrafficLightPlanResult] = []
         let longRoute = route([.init(latitude: 37, longitude: -122), .init(latitude: 37, longitude: -121.965)])
-        _ = try await planner.enrich(longRoute, probability: 1, onUpdate: { updates.append($0) })
+        _ = try await planner.enrich(longRoute, probability: 1, allowOnline: true, onUpdate: { updates.append($0) })
         XCTAssertEqual(updates.count, 2)
         XCTAssertTrue(updates[0].notice.contains("Partial road details"))
         XCTAssertFalse(updates[1].notice.contains("Partial road details"))
         XCTAssertEqual(fixture.requests.map { $0.url!.host! }, ["overpass-api.de", "overpass.private.coffee", "overpass.private.coffee"])
         now += 31
         let otherRoute = route([.init(latitude: 37, longitude: -122), .init(latitude: 37, longitude: -121.991)])
-        _ = try await planner.enrich(otherRoute, probability: 1)
+        _ = try await planner.enrich(otherRoute, probability: 1, allowOnline: true)
         XCTAssertEqual(Array(fixture.requests.suffix(2)).map { $0.url!.host! }, ["overpass.private.coffee", "overpass-api.de"])
         XCTAssertEqual(fixture.requests.count, 5)
     }
@@ -406,7 +468,7 @@ final class RoadMetadataTests: XCTestCase {
         let source = publicShortRoute()
         for expectedDelay in [120.0, 80] {
             do {
-                _ = try await planner.enrich(source, probability: 1, onUpdate: { _ in XCTFail("Failed metadata was published") })
+                _ = try await planner.enrich(source, probability: 1, allowOnline: true, onUpdate: { _ in XCTFail("Failed metadata was published") })
                 XCTFail("Both providers are cooling down")
             } catch {
                 XCTAssertEqual((error as? RoadMetadataError)?.retryAfter ?? -1, expectedDelay, accuracy: 0.001)
@@ -423,7 +485,7 @@ final class RoadMetadataTests: XCTestCase {
             let session = RoadMetadataURLProtocol.session(for: fixture)
             defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
             let planner = TrafficLightPlanner(session: session, now: { Date(timeIntervalSince1970: 0) })
-            do { _ = try await planner.enrich(publicShortRoute(), probability: 1); XCTFail("Both providers failed") }
+            do { _ = try await planner.enrich(publicShortRoute(), probability: 1, allowOnline: true); XCTFail("Both providers failed") }
             catch { XCTAssertEqual((error as? RoadMetadataError)?.retryAfter ?? -1, expectedDelay, accuracy: 0.001) }
             XCTAssertEqual(fixture.requests.count, 2)
         }
@@ -436,7 +498,7 @@ final class RoadMetadataTests: XCTestCase {
         defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
         let planner = TrafficLightPlanner(session: session)
         do {
-            _ = try await planner.enrich(route([.init(latitude:37,longitude:-122),.init(latitude:37,longitude:-121.99)]), probability: 1)
+            _ = try await planner.enrich(route([.init(latitude:37,longitude:-122),.init(latitude:37,longitude:-121.99)]), probability: 1, allowOnline: true)
             XCTFail("An offline route must retain fallback and schedule recovery")
         } catch {
             XCTAssertNotNil((error as? RoadMetadataError)?.retryAfter)
@@ -452,7 +514,7 @@ final class RoadMetadataTests: XCTestCase {
         defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
         let planner = TrafficLightPlanner(session: session)
         do {
-            _ = try await planner.enrich(publicShortRoute(), probability: 1,
+            _ = try await planner.enrich(publicShortRoute(), probability: 1, allowOnline: true,
                                         onUpdate: { _ in XCTFail("Cancelled metadata was published") })
             XCTFail("Cancellation must propagate")
         } catch { XCTAssertTrue(error is CancellationError) }
@@ -466,7 +528,7 @@ final class RoadMetadataTests: XCTestCase {
         defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
         let planner = TrafficLightPlanner(session: session)
         let source = publicShortRoute()
-        let task = Task { try await planner.enrich(source, probability: 1,
+        let task = Task { try await planner.enrich(source, probability: 1, allowOnline: true,
                                                    onUpdate: { _ in XCTFail("Cancelled metadata was published") }) }
         task.cancel()
         do { _ = try await task.value; XCTFail("Cancellation must propagate") }
@@ -481,13 +543,202 @@ final class RoadMetadataTests: XCTestCase {
         defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
         let planner = TrafficLightPlanner(session: session)
         do {
-            _ = try await planner.enrich(publicShortRoute(), probability: 1)
+            _ = try await planner.enrich(publicShortRoute(), probability: 1, allowOnline: true)
             XCTFail("Certificate failure must end the request")
         } catch {
             XCTAssertTrue(error is RoadMetadataError)
             XCTAssertNil((error as? RoadMetadataError)?.retryAfter)
         }
         XCTAssertEqual(fixture.requests.count, 1)
+    }
+
+    @MainActor
+    func testOnlineLookupRequiresOptInAndSwitchingItOffDropsPriorOnlineSignals() async throws {
+        let fixture = RoadMetadataURLProtocol.Fixture(statuses: [200])
+        let session = RoadMetadataURLProtocol.session(for: fixture)
+        defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
+        let planner = TrafficLightPlanner(session: session, index: nil)
+        var source = publicShortRoute()
+        source.speedHints = [.init(startDistance: 0, endDistance: source.distance, metersPerSecond: 12, isEstimated: true)]
+        let local = try await planner.enrich(source, probability: 1)
+        XCTAssertEqual(local.source, .estimate)
+        XCTAssertEqual(local.route.speedSegments, source.speedHints)
+        XCTAssertEqual(local.mappedLimitFraction, 0)
+        XCTAssertTrue(fixture.requests.isEmpty)
+        var firstUpdates: [RoadDetailSource] = []
+        let resolved = try await planner.enrich(source, probability: 1, allowOnline: true) {
+            firstUpdates.append($0.source)
+        }
+        XCTAssertEqual(firstUpdates, [.estimate, .online])
+        XCTAssertEqual(resolved.mappedLimitFraction, 1, accuracy: 0.001)
+        XCTAssertEqual(resolved.progress, 1)
+        XCTAssertEqual(resolved.signalCount, 1)
+        let optOut = try await planner.enrich(resolved.route, probability: 1, allowOnline: false)
+        XCTAssertEqual(optOut.source, .estimate)
+        XCTAssertEqual(optOut.route.speedSegments, source.speedHints)
+        XCTAssertTrue(optOut.route.trafficLights.isEmpty)
+        XCTAssertEqual(fixture.requests.count, 1, "Online opt-out should not even reuse cached online details")
+    }
+
+    @MainActor
+    func testHintPublicationPrecedesEvenAnUnsuccessfulOnlineAttempt() async {
+        let fixture = RoadMetadataURLProtocol.Fixture(statuses: [504, 503])
+        let session = RoadMetadataURLProtocol.session(for: fixture)
+        defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
+        let planner = TrafficLightPlanner(session: session, index: nil)
+        var source = publicShortRoute()
+        source.speedHints = [.init(startDistance: 0, endDistance: source.distance, metersPerSecond: 16, isEstimated: true)]
+        var delivered: [TrafficLightPlanResult] = []
+        do {
+            _ = try await planner.enrich(source, probability: 0.5, allowOnline: true) { result in
+                XCTAssertTrue(fixture.requests.isEmpty)
+                delivered.append(result)
+            }
+            XCTFail("Both services failed")
+        } catch {
+            XCTAssertNotNil((error as? RoadMetadataError)?.retryAfter)
+        }
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first?.source, .estimate)
+        XCTAssertEqual(delivered.first?.route.speedSegments, source.speedHints)
+        XCTAssertEqual(delivered.first?.progress, 0)
+    }
+
+    @MainActor
+    func testPermanentServiceRefusalsAreNotRetriedAfterTheTemporaryCooldown() async throws {
+        let fixture = RoadMetadataURLProtocol.Fixture(statuses: [200, 503, 200],
+            responseBodies: [0: #"{"error":"Your queries are permanently banned from this endpoint."}"#])
+        let session = RoadMetadataURLProtocol.session(for: fixture)
+        defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
+        var now = Date(timeIntervalSince1970: 1_000)
+        let planner = TrafficLightPlanner(session: session, now: { now })
+        do {
+            _ = try await planner.enrich(publicShortRoute(), probability: 1, allowOnline: true)
+            XCTFail("Both services failed")
+        } catch {
+            XCTAssertEqual((error as? RoadMetadataError)?.retryAfter, 30)
+        }
+        now += 31
+        let resolved = try await planner.enrich(publicShortRoute(), probability: 1, allowOnline: true)
+        XCTAssertEqual(resolved.signalCount, 1)
+        XCTAssertEqual(fixture.requests.compactMap { $0.url?.host },
+                       ["overpass-api.de", "overpass.private.coffee", "overpass.private.coffee"])
+    }
+
+    func testSpeedHintsOnlyFillGapsAndRemainEstimates() {
+        let mapped: [RouteSpeedSegment] = [
+            .init(startDistance: 25, endDistance: 35, metersPerSecond: 20),
+            .init(startDistance: 60, endDistance: 82, metersPerSecond: 23),
+            .init(startDistance: 90, endDistance: 120, metersPerSecond: 17)
+        ]
+        let hints: [RouteSpeedSegment] = [
+            .init(startDistance: 0, endDistance: 75, metersPerSecond: 10),
+            .init(startDistance: 75, endDistance: 130, metersPerSecond: 14)
+        ]
+        let filled = RoadMetadataMatcher.fillingGaps(in: mapped, with: hints)
+        XCTAssertEqual(filled.map(\.startDistance), [0, 25, 35, 60, 82, 90, 120])
+        XCTAssertEqual(filled.map(\.endDistance), [25, 35, 60, 82, 90, 120, 130])
+        XCTAssertEqual(filled.map(\.metersPerSecond), [10, 20, 10, 23, 14, 17, 14])
+        XCTAssertEqual(filled.filter { !$0.isEstimated }, mapped)
+    }
+
+    func testDirectionalSignalsOnlyAffectTheApproachAndTolerateNumericUnitSpacing() throws {
+        let points = [CLLocationCoordinate2D(latitude: 37, longitude: -122), .init(latitude: 37, longitude: -121.99)]
+        let elements = try decode("""
+        {"elements":[
+          {"type":"way","id":1,"nodes":[1,2,3],"tags":{"highway":"primary","maxspeed:forward":"45MPH","maxspeed:backward":"25 mph"},"geometry":[{"lat":37,"lon":-122},{"lat":37,"lon":-121.99}]},
+          {"type":"node","id":2,"lat":37,"lon":-121.995,"tags":{"highway":"traffic_signals","traffic_signals:direction":"forward"}},
+          {"type":"node","id":9,"lat":37,"lon":-121.992,"tags":{"highway":"traffic_signals"}}
+        ]}
+        """)
+        let forward = route(points), backward = route(Array(points.reversed()))
+        func match(_ value: PlannedRoute) -> TrafficLightPlanResult {
+            RoadMetadataMatcher.makeResult(route: value, elements: elements, coverageEnd: value.distance,
+                                           probability: 1, includeTrafficLights: true)
+        }
+        XCTAssertEqual(match(forward).signalCount, 1, "An unconnected signal must not create an extra wait")
+        XCTAssertEqual(match(backward).signalCount, 0)
+        XCTAssertEqual(match(forward).mappedLimitFraction, 1, accuracy: 0.001)
+        XCTAssertEqual(match(forward).route.speedSegments.first?.metersPerSecond ?? 0, 45 * 0.44704, accuracy: 0.001)
+        XCTAssertEqual(match(backward).route.speedSegments.first?.metersPerSecond ?? 0, 25 * 0.44704, accuracy: 0.001)
+    }
+
+    func testReturnVisitHasIndependentIdentityThatSurvivesProbabilityChanges() throws {
+        let origin = CLLocationCoordinate2D(latitude: 37, longitude: -122)
+        let source = route([origin, .init(latitude: 37, longitude: -121.99), origin])
+        let elements = try decode("""
+        {"elements":[
+          {"type":"way","id":1,"nodes":[1,2,3],"tags":{"highway":"primary","maxspeed":"45 mph"},"geometry":[{"lat":37,"lon":-122},{"lat":37,"lon":-121.99}]},
+          {"type":"node","id":2,"lat":37,"lon":-121.995,"tags":{"highway":"traffic_signals"}}
+        ]}
+        """)
+        func visits(_ probability: Double) -> [TrafficLightDecision] {
+            RoadMetadataMatcher.makeResult(route: source, elements: elements, coverageEnd: source.distance,
+                                           probability: probability, includeTrafficLights: true).route.trafficLights
+        }
+        let red = visits(1), green = visits(0)
+        XCTAssertEqual(red.count, 2)
+        XCTAssertEqual(Set(red.map(\.id)).count, 2, "Skipping this signal outbound must not skip its return visit")
+        XCTAssertEqual(red.map(\.id), green.map(\.id))
+        XCTAssertEqual(red, visits(1))
+        XCTAssertEqual(green.map(\.delaySeconds), [0, 0])
+
+        var returnLeg = route(Array(source.coordinates.dropFirst()))
+        returnLeg.roadSampleSeed = source.id
+        var lastLight = try XCTUnwrap(red.last)
+        lastLight.distance -= source.distance / 2
+        returnLeg.trafficLights = [lastLight]
+        let remaining = RoadMetadataMatcher.makeResult(route: returnLeg, elements: elements, coverageEnd: returnLeg.distance,
+                                                       probability: 1, includeTrafficLights: true)
+        XCTAssertEqual(remaining.route.trafficLights.map(\.id), [lastLight.id])
+        XCTAssertEqual(remaining.route.trafficLights.map(\.delaySeconds), [lastLight.delaySeconds])
+    }
+
+    func testTruncatedAndInvalidOfflineIndexesYieldNoMatches() throws {
+        XCTAssertNil(OfflineRoadIndex(bytes: Data("OMROAD01".utf8)))
+        XCTAssertNil(OfflineRoadIndex(bytes: Data(repeating: 255, count: 128)))
+        var truncated = Data("OMROAD01".utf8)
+        truncated.append(contentsOf: [1, 0, 0, 0])
+        truncated.append(Data(repeating: 0, count: 16))
+        let pack = try XCTUnwrap(OfflineRoadIndex(bytes: truncated))
+        let geometry = RouteGeometry([.init(latitude: 33.4, longitude: -112), .init(latitude: 33.401, longitude: -112)])
+        XCTAssertTrue(try pack.elements(for: geometry, upTo: geometry.length).isEmpty)
+    }
+
+    @MainActor
+    func testBundledArizonaRoadsWorkWithoutNetworkAndSuppressRedundantRequests() async throws {
+        // Public road centerlines crossing tile seams. These exercise the
+        // shipped data rather than an in-memory replacement for the matcher.
+        let fixture = RoadMetadataURLProtocol.Fixture(statuses: [503])
+        let session = RoadMetadataURLProtocol.session(for: fixture)
+        defer { session.invalidateAndCancel(); RoadMetadataURLProtocol.remove(fixture) }
+        let planner = TrafficLightPlanner(session: session)
+        let camelback = route([.init(latitude: 33.50925, longitude: -112.069),
+                               .init(latitude: 33.50921, longitude: -112.059),
+                               .init(latitude: 33.50922, longitude: -112.051)])
+        let red = try await planner.enrich(camelback, probability: 1)
+        XCTAssertEqual(red.source, .offline)
+        XCTAssertGreaterThan(red.mappedLimitFraction, 0.9)
+        XCTAssertGreaterThanOrEqual(red.signalCount, 2)
+        XCTAssertEqual(red.signalCoordinates.count, red.signalCount)
+        XCTAssertTrue(red.route.trafficLights.allSatisfy { (5...90).contains($0.delaySeconds) })
+        let green = try await planner.enrich(red.route, probability: 0, allowOnline: true)
+        XCTAssertEqual(green.source, .offline)
+        XCTAssertEqual(green.signalCount, red.signalCount)
+        XCTAssertEqual(green.route.speedSegments, red.route.speedSegments)
+        XCTAssertEqual(red.route.duration(atSpeed: 10) - green.route.duration(atSpeed: 10),
+                       red.route.plannedDelaySeconds, accuracy: 0.001)
+        let freeway = route([.init(latitude: 33.38550, longitude: -111.923),
+                             .init(latitude: 33.38557, longitude: -111.910),
+                             .init(latitude: 33.38561, longitude: -111.898)])
+        let highway = try await planner.enrich(freeway, probability: 1, allowOnline: true)
+        XCTAssertEqual(highway.source, .offline)
+        XCTAssertGreaterThan(highway.mappedLimitFraction, 0.95)
+        XCTAssertTrue(highway.route.speedSegments.contains {
+            !$0.isEstimated && abs($0.metersPerSecond - 65 * 0.44704) < 0.001
+        })
+        XCTAssertEqual(highway.signalCount, 0, "The US 60 through lanes must not stop for service roads")
+        XCTAssertTrue(fixture.requests.isEmpty, "Covered Arizona sections must never be submitted to Overpass")
     }
 
 }

@@ -21,7 +21,7 @@ final class IdeviceLogFileManager {
     func prepareForLogging() {
         compactIfNeeded()
 
-        queue.async {
+        queue.async { [self] in
             guard self.timer == nil else { return }
 
             let timer = DispatchSource.makeTimerSource(queue: self.queue)

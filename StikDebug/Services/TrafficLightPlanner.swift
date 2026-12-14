@@ -1,68 +1,200 @@
 import Foundation
 import CoreLocation
+import CryptoKit
+
+enum RoadDetailSource: Equatable {
+    case offline, estimate, online, combined
+}
 
 struct TrafficLightPlanResult {
     var route: PlannedRoute
     var notice: String
     var signalCount: Int
+    var source: RoadDetailSource = .estimate
+    /// Share of the checked distance with a numeric, mapped speed limit.
+    var mappedLimitFraction = 0.0
+    var progress = 1.0
+    var signalCoordinates: [UUID: CLLocationCoordinate2D] = [:]
+
+    mutating func locateSignals(on geometry: RouteGeometry) {
+        signalCoordinates.removeAll(keepingCapacity: true)
+        for light in route.trafficLights {
+            signalCoordinates[light.id] = geometry.coordinate(at: light.distance)
+        }
+    }
 }
 
-/// Loads optional road details after MapKit geometry is ready. The first short
-/// section is published before subsequent sections; Go never depends on this.
+/// A 307/308 redirect can forward the POST body (the route) to a different
+/// operator. Only the caller's explicit, approved failover may change hosts.
+private final class RoadRequestPolicy: NSObject, URLSessionTaskDelegate {
+    static let shared = RoadRequestPolicy()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+/// MapKit creates the route first. Match the local pack off the UI thread,
+/// then optionally fill uncovered sections from the two approved services.
+/// Neither the network nor the local matcher blocks Go.
 @MainActor
 final class TrafficLightPlanner {
-    private var cache: [String: (Date, RoadMetadataResponse)] = [:]
+    private static let roadSession = URLSession(configuration: .ephemeral)
+    private final class CachedRoads {
+        let time: Date
+        let response: RoadMetadataResponse
+        init(_ response: RoadMetadataResponse, at time: Date) {
+            self.time = time
+            self.response = response
+        }
+    }
+    // Keep route queries in memory only. Bounding the cost as well as the
+    // count prevents successive long, dense city trips pinning huge payloads.
+    private let cache = NSCache<NSString, CachedRoads>()
     private var prefersMirror = false
     private var providerCooldowns: [String: Date] = [:]
+    private var blockedProviders = Set<String>()
     private let session: URLSession
     private let now: @MainActor () -> Date
+    private let index: OfflineRoadIndex?
 
-    init(session: URLSession = .shared, now: @escaping @MainActor () -> Date = Date.init) {
-        self.session = session
+    init(session: URLSession? = nil, index: OfflineRoadIndex? = .bundled,
+         now: @escaping @MainActor () -> Date = Date.init) {
+        self.session = session ?? Self.roadSession
+        self.index = index
         self.now = now
+        cache.countLimit = 64
+        cache.totalCostLimit = 24 * 1024 * 1024
     }
 
     func enrich(_ route: PlannedRoute, probability: Double,
-                includeTrafficLights: Bool = true,
+                includeTrafficLights: Bool = true, allowOnline: Bool = false,
                 onUpdate: (@MainActor (TrafficLightPlanResult) -> Void)? = nil) async throws -> TrafficLightPlanResult {
+        try Task.checkCancellation()
         let geometry = RouteGeometry(route.coordinates)
         guard geometry.length > 0 else {
-            return .init(route: route, notice: "No road details for this route.", signalCount: 0)
+            let empty = TrafficLightPlanResult(route: route, notice: "No road details for this route.", signalCount: 0)
+            onUpdate?(empty)
+            return empty
         }
-        // Bound public-service work. Long trips keep their explicit fallback
-        // beyond the fetched corridor rather than inventing speed limits.
         let coverageEnd = min(geometry.length, 300_000)
-        var start = 0.0
-        var elements: [String: RoadMetadataElement] = [:]
-        var result = TrafficLightPlanResult(route: route, notice: "Loading road details…", signalCount: 0)
-        while start < coverageEnd {
+        let offline = Task.detached(priority: .userInitiated) { [index] in
+            let elements = try index?.elements(for: geometry, upTo: coverageEnd) ?? []
             try Task.checkCancellation()
-            let end = min(coverageEnd, start + (start == 0 ? 1_500 : 6_000))
-            let points = RoadMetadataMatcher.queryPoints(geometry, from: start, to: end)
-            let query = Self.query(points: points, includeLights: includeTrafficLights)
+            var base = route
+            // Turning off online lookup must discard prior online matches.
+            base.speedSegments = []
+            base.trafficLights = []
+            let local = RoadMetadataMatcher.makeResult(
+                route: base, elements: elements, coverageEnd: coverageEnd, probability: probability,
+                includeTrafficLights: includeTrafficLights, source: .offline, previousLights: route.trafficLights
+            )
+            return (local, elements)
+        }
+        let (local, localElements) = try await withTaskCancellationHandler {
+            try await offline.value
+        } onCancel: { offline.cancel() }
+        try Task.checkCancellation()
+        let pending = allowOnline ? missingSections(through: coverageEnd, local: local.route.speedSegments) : []
+        var result = local
+        result.route.speedSegments = RoadMetadataMatcher.fillingGaps(in: local.route.speedSegments, with: route.speedHints)
+        guard !pending.isEmpty else {
+            onUpdate?(result)
+            return result
+        }
+
+        // Do not replace a prior successful prefix with only estimates on retry.
+        // Probability changes sample the same OSM IDs from cached responses.
+        let retained = !route.speedSegments.isEmpty || !route.trafficLights.isEmpty
+        var base = retained ? route : result.route
+        if retained, !route.trafficLights.isEmpty {
+            // A probability edit is local. Publish the new waits immediately,
+            // even if the raw query cache expired and both hosts are offline.
+            let seed = route.roadSampleSeed ?? route.id
+            base.trafficLights = includeTrafficLights ? route.trafficLights.map { old in
+                guard let node = old.sourceNode, let visit = old.sourceVisit else { return old }
+                var light = old
+                light.delaySeconds = RoadMetadataMatcher.delay(routeID: seed, signalID: node,
+                                                               visit: visit, probability: probability)
+                return light
+            } : []
+            let known = base.speedSegments.filter { !$0.isEstimated }.reduce(0.0) { $0 + ($1.endDistance - $1.startDistance) }
+            result = .init(route: base, notice: "Using previously loaded road details.", signalCount: base.trafficLights.count,
+                           source: local.source == .offline ? .combined : .online,
+                           mappedLimitFraction: min(1, known / geometry.length), progress: 0)
+            result.locateSignals(on: geometry)
+            onUpdate?(result)
+        } else if !retained, !result.route.speedSegments.isEmpty || !result.route.trafficLights.isEmpty {
+            result.progress = pending[0].lowerBound / geometry.length
+            onUpdate?(result)
+        }
+        let matchingBase = base
+        var elements: [String: RoadMetadataElement] = [:]
+        for (index, section) in pending.enumerated() {
+            try Task.checkCancellation()
+            let queries = await Task.detached(priority: .utility) {
+                let points = RoadMetadataMatcher.queryPoints(geometry, from: section.lowerBound, to: section.upperBound)
+                let all = Self.query(points: points, includeLights: true)
+                return (all, includeTrafficLights ? all : Self.query(points: points, includeLights: false))
+            }.value
+            try Task.checkCancellation()
+            let (withLights, query) = queries
             let response: RoadMetadataResponse
-            if let saved = cache[query], now().timeIntervalSince(saved.0) < 3_600 {
-                response = saved.1
+            if let saved = cached(query) ?? cached(withLights) {
+                response = saved
             } else {
                 response = try await fetch(query: query)
-                if cache.count >= 64, let oldest = cache.min(by: { $0.value.0 < $1.value.0 })?.key {
-                    cache.removeValue(forKey: oldest)
+                let cost = response.elements.reduce(0) { sum, element in
+                    let geometryBytes = (element.geometry?.count ?? 0) * 16 + (element.nodes?.count ?? 0) * 8
+                    return sum + geometryBytes + (element.tags?.count ?? 0) * 128 + 256
                 }
-                cache[query] = (now(), response)
+                cache.setObject(CachedRoads(response, at: now()), forKey: query as NSString, cost: cost)
             }
             try Task.checkCancellation()
             for element in response.elements { elements["\(element.type):\(element.id)"] = element }
-            let currentElements = Array(elements.values)
-            let currentEnd = end
-            result = await Task.detached(priority: .utility) {
-                RoadMetadataMatcher.makeResult(route: route, elements: currentElements, coverageEnd: currentEnd,
-                                               probability: probability, includeTrafficLights: includeTrafficLights)
-            }.value
+            // Each OSM way can span multiple offline cells. A fresh whole way
+            // replaces all of its tile pieces, while unrelated roads survive.
+            let live = elements
+            let end = index + 1 < pending.count ? pending[index + 1].lowerBound : coverageEnd
+            let matching = Task.detached(priority: .utility) {
+                let available = localElements.filter { live["\($0.type):\($0.id)"] == nil } + Array(live.values)
+                var matched = RoadMetadataMatcher.makeResult(
+                    route: matchingBase, elements: available, coverageEnd: end, probability: probability,
+                    includeTrafficLights: includeTrafficLights, source: local.source == .offline ? .combined : .online
+                )
+                matched.route.speedSegments = RoadMetadataMatcher.fillingGaps(in: matched.route.speedSegments, with: route.speedHints)
+                return matched
+            }
+            result = await withTaskCancellationHandler { await matching.value } onCancel: { matching.cancel() }
             try Task.checkCancellation()
             onUpdate?(result)
-            start = end
         }
         return result
+    }
+
+    private func cached(_ query: String) -> RoadMetadataResponse? {
+        guard let item = cache.object(forKey: query as NSString),
+              now().timeIntervalSince(item.time) < 3_600 else { return nil }
+        return item.response
+    }
+
+    /// A parking lot or an untagged speed in an otherwise well-covered tile
+    /// does not warrant sending a route to a remote provider. Check matched
+    /// *roads*, including class estimates, before filling gaps with MapKit pace.
+    private func missingSections(through end: Double, local: [RouteSpeedSegment]) -> [Range<Double>] {
+        var pending: [Range<Double>] = []
+        var start = 0.0
+        while start < end {
+            let next = min(end, start + (start == 0 ? 1_500 : 6_000))
+            let covered = local.reduce(0.0) { sum, segment in
+                sum + max(0, min(segment.endDistance, next) - max(segment.startDistance, start))
+            }
+            if covered < (next - start) * 0.75 { pending.append(start..<next) }
+            start = next
+        }
+        return pending
     }
 
     private func fetch(query: String) async throws -> RoadMetadataResponse {
@@ -71,7 +203,7 @@ final class TrafficLightPlanner {
         let providers = prefersMirror ? [mirror, primary] : [primary, mirror]
         // Bound a failed pass to two short requests. A busy host gets a cooldown;
         // the route-owned task retries later while playback keeps moving.
-        for provider in providers {
+        for provider in providers where !blockedProviders.contains(provider) {
             try Task.checkCancellation()
             if let until = providerCooldowns[provider], until > now() { continue }
             do {
@@ -79,18 +211,26 @@ final class TrafficLightPlanner {
                 prefersMirror = provider == mirror
                 providerCooldowns[provider] = nil
                 return response
+            } catch is ProviderRefused {
+                // Some endpoints send a permanent refusal in an HTTP 200
+                // JSON response. Do not keep hitting that host on every retry.
+                blockedProviders.insert(provider)
+                providerCooldowns[provider] = nil
             } catch let failure as ProviderFailure {
                 providerCooldowns[provider] = now().addingTimeInterval(max(30, failure.delay))
             }
         }
         try Task.checkCancellation()
-        let nextAttempt = providers.compactMap { providerCooldowns[$0] }.min()
-        throw RoadMetadataError.serviceUnavailable(retryAfter: max(0, nextAttempt?.timeIntervalSince(now()) ?? 30))
+        guard let nextAttempt = providers.compactMap({ providerCooldowns[$0] }).min() else {
+            throw RoadMetadataError.unavailable
+        }
+        throw RoadMetadataError.serviceUnavailable(retryAfter: max(0, nextAttempt.timeIntervalSince(now())))
     }
 
     private struct ProviderFailure: Error {
         var delay: Double = 30
     }
+    private struct ProviderRefused: Error {}
 
     private static let transientStatuses = [408, 429, 500, 502, 503, 504]
 
@@ -100,7 +240,8 @@ final class TrafficLightPlanner {
         request.timeoutInterval = 10
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("OmegaLocSim/3.3.1 (https://github.com/Omega-Omega-Omega/Omega-LocSim)", forHTTPHeaderField: "User-Agent")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "local"
+        request.setValue("OmegaLocSim/\(version) (https://github.com/Omega-Omega-Omega/Omega-LocSim)", forHTTPHeaderField: "User-Agent")
         var body = URLComponents()
         body.queryItems = [URLQueryItem(name: "data", value: query)]
         request.httpBody = body.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
@@ -108,7 +249,7 @@ final class TrafficLightPlanner {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: RoadRequestPolicy.shared)
         } catch {
             try Task.checkCancellation()
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
@@ -121,6 +262,10 @@ final class TrafficLightPlanner {
         }
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw RoadMetadataError.unavailable }
+        if http.statusCode == 403 || (data.count < 4_096 &&
+            String(decoding: data, as: UTF8.self).localizedCaseInsensitiveContains("permanently banned")) {
+            throw ProviderRefused()
+        }
         if Self.transientStatuses.contains(http.statusCode) {
             throw ProviderFailure(delay: Self.providerDelay(response: http, now: now()))
         }
@@ -129,7 +274,10 @@ final class TrafficLightPlanner {
         }
         // Overpass can return HTTP 200 with a runtime-error remark, or an HTML
         // provider error. Neither is usable metadata and neither is cached.
-        guard let decoded = try? JSONDecoder().decode(RoadMetadataResponse.self, from: data),
+        let responseTask = Task.detached(priority: .utility) {
+            try? JSONDecoder().decode(RoadMetadataResponse.self, from: data)
+        }
+        guard let decoded = await responseTask.value,
               decoded.remark == nil else { throw ProviderFailure() }
         return decoded
     }
@@ -152,8 +300,9 @@ final class TrafficLightPlanner {
         return max(backoff, seconds)
     }
 
-    private static func query(points: [CLLocationCoordinate2D], includeLights: Bool) -> String {
-        let path = points.map { String(format: "%.6f,%.6f", locale: Locale(identifier: "en_US_POSIX"), $0.latitude, $0.longitude) }.joined(separator: ",")
+    nonisolated private static func query(points: [CLLocationCoordinate2D], includeLights: Bool) -> String {
+        let locale = Locale(identifier: "en_US_POSIX")
+        let path = points.map { String(format: "%.6f,%.6f", locale: locale, $0.latitude, $0.longitude) }.joined(separator: ",")
         let roads = "way(around:45,\(path))[\"highway\"~\"^(motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|service|living_street)$\"];"
         let lights = includeLights ? "node(around:35,\(path))[\"highway\"=\"traffic_signals\"];" : ""
         return "[out:json][timeout:8][maxsize:33554432];(\(roads)\(lights));out body geom qt;"
@@ -171,9 +320,9 @@ enum RoadMetadataError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unavailable:
-            return "Road details are unavailable. The route can use your fallback speed; retry to add mapped limits and lights."
+            return "Online road details are unavailable. Existing limits and estimates stay in use."
         case .serviceUnavailable:
-            return "The road-data servers are busy or not responding. Existing road details are kept while unloaded sections use fallback speed."
+            return "The road services are busy. Existing limits and estimates stay in use."
         }
     }
 }
@@ -225,9 +374,9 @@ enum RoadMetadataMatcher {
         // Conditional and lane-dependent restrictions are not represented as a
         // single known limit. They deliberately use the estimated fallback.
         guard !raw.contains(";"), !raw.contains("|"), !raw.contains("@") else { return nil }
-        let parts = raw.split(separator: " ")
-        guard let first = parts.first, let value = Double(first), value.isFinite, value > 0 else { return nil }
-        let unit = parts.dropFirst().joined(separator: " ")
+        let digits = raw.prefix { $0.isNumber || $0 == "." }
+        guard let value = Double(digits), value.isFinite, value > 0 else { return nil }
+        let unit = raw.dropFirst(digits.count).trimmingCharacters(in: .whitespaces)
         let multiplier: Double
         switch unit {
         case "mph": multiplier = 0.44704
@@ -237,6 +386,33 @@ enum RoadMetadataMatcher {
         }
         let speed = value * multiplier
         return speed <= 60 ? speed : nil
+    }
+
+    /// Ordered, non-overlapping location spans take precedence over MapKit
+    /// hints, including when a single hint straddles several mapped sections.
+    static func fillingGaps(in profile: [RouteSpeedSegment], with hints: [RouteSpeedSegment]) -> [RouteSpeedSegment] {
+        guard !hints.isEmpty else { return profile }
+        var result: [RouteSpeedSegment] = []
+        var index = 0
+        var cursor = 0.0
+        func fill(until end: Double) {
+            while index < hints.count, hints[index].startDistance < end {
+                var hint = hints[index]
+                hint.startDistance = max(cursor, hint.startDistance)
+                hint.endDistance = min(end, hint.endDistance)
+                hint.isEstimated = true
+                if hint.endDistance > hint.startDistance { result.append(hint) }
+                if hints[index].endDistance > end { break }
+                index += 1
+            }
+        }
+        for segment in profile {
+            fill(until: segment.startDistance)
+            result.append(segment)
+            cursor = segment.endDistance
+        }
+        fill(until: .infinity)
+        return result
     }
 
     static func estimatedSpeed(for highway: String) -> Double {
@@ -271,6 +447,16 @@ enum RoadMetadataMatcher {
         let probability = probability.isFinite ? min(1, max(0, probability)) : 0.5
         let red = next() < probability || probability == 1
         return red ? Double(5 + min(85, Int(next() * 86))) : 0
+    }
+
+    /// Refreshes and changes to red-light probability leave each intersection's
+    /// identity intact. Repeated visits on a loop get independent decisions.
+    private static func signalID(routeID: UUID, node: Int64, visit: Int) -> UUID {
+        let key = "\(routeID.uuidString):\(node):\(visit)"
+        var bytes = SHA256.hash(data: Data(key.utf8)).withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) }
+        bytes.6 = (bytes.6 & 0x0f) | 0x80
+        bytes.8 = (bytes.8 & 0x3f) | 0x80
+        return UUID(uuid: bytes)
     }
 
     static func queryPoints(_ geometry: RouteGeometry, from start: Double, to end: Double) -> [CLLocationCoordinate2D] {
@@ -331,7 +517,9 @@ enum RoadMetadataMatcher {
     }
 
     static func makeResult(route: PlannedRoute, elements: [RoadMetadataElement], coverageEnd: Double,
-                           probability: Double, includeTrafficLights: Bool) -> TrafficLightPlanResult {
+                           probability: Double, includeTrafficLights: Bool,
+                           source: RoadDetailSource = .online,
+                           previousLights: [TrafficLightDecision]? = nil) -> TrafficLightPlanResult {
         let geometry = RouteGeometry(route.coordinates)
         guard let origin = geometry.points.first else { return .init(route: route, notice: "No route.", signalCount: 0) }
         let plane = Plane(reference: origin)
@@ -347,11 +535,18 @@ enum RoadMetadataMatcher {
         func cell(_ point: XY) -> Cell { Cell(x: Int(floor(point.x / cellSize)), y: Int(floor(point.y / cellSize))) }
         var roadPieces: [RoadPiece] = []
         var roadGrid: [Cell: [Int]] = [:]
+        let signals = includeTrafficLights ? elements.filter {
+            $0.type == "node" && $0.tags?["highway"] == "traffic_signals"
+        } : []
+        let signalIDs = Set(signals.map(\.id))
         var nodeWays: [Int64: Set<Int64>] = [:]
         for element in elements where element.type == "way" {
+            guard !Task.isCancelled else { break }
             guard let points = element.geometry, let tags = element.tags, tags["highway"] != nil,
                   points.allSatisfy({ validCoordinate(latitude: $0.lat, longitude: $0.lon) }) else { continue }
-            for node in element.nodes ?? [] { nodeWays[node, default: []].insert(element.id) }
+            for node in element.nodes ?? [] where signalIDs.contains(node) {
+                nodeWays[node, default: []].insert(element.id)
+            }
             for (a, b) in zip(points, points.dropFirst()) {
                 let (rawStart, rawEnd) = plane.edge(from: a, to: b)
                 guard let (start, end) = clip(rawStart, rawEnd, minimum: minimum, maximum: maximum) else { continue }
@@ -369,58 +564,93 @@ enum RoadMetadataMatcher {
             }
         }
         var profile: [RouteSpeedSegment] = []
-        var matchedRoads: [Int: (id: Int64, highway: String)] = [:]
-        var distance=0.0
-        while distance < end {
-            let next=min(end,distance+30), middle=(distance+next)/2
-            guard let c=geometry.coordinate(at:middle), let ca=geometry.coordinate(at:distance), let cb=geometry.coordinate(at:next) else { break }
-            let p=plane.point(c), a=plane.point(ca), b=plane.point(cb), center=cell(p)
-            let dx=b.x-a.x, dy=b.y-a.y, routeLength=max(0.001,hypot(dx,dy))
-            var best: (score:Double,tags:[String:String],forward:Bool,wayID:Int64)?
-            var visited=Set<Int>()
-            for x in (center.x-1)...(center.x+1) { for y in (center.y-1)...(center.y+1) {
-                for index in roadGrid[Cell(x:x,y:y)] ?? [] where visited.insert(index).inserted {
-                    let road=roadPieces[index], projection=project(p,onto:road.a,road.b)
-                    guard projection.offset < 28 else { continue }
-                    let rx=road.b.x-road.a.x, ry=road.b.y-road.a.y
-                    let dot=(dx*rx+dy*ry)/(routeLength*max(0.001,hypot(rx,ry)))
-                    guard abs(dot) > 0.72 else { continue }
-                    if ["yes","1","true"].contains(road.tags["oneway"] ?? ""), dot < 0 { continue }
-                    if road.tags["highway"] == "motorway", road.tags["oneway"] == nil, dot < 0 { continue }
-                    if road.tags["oneway"] == "-1", dot > 0 { continue }
-                    let score=projection.offset+(1-abs(dot))*20
-                    if best == nil || score < best!.score { best=(score,road.tags,dot>=0,road.wayID) }
+        // A shorter stride keeps turns and short turn lanes from being assigned
+        // the speed of the neighboring through lane. Reuse one visited array
+        // rather than creating a fresh Set for every sample.
+        let stride = 15.0
+        var matchedRoads: [Int: (id: Int64, forward: Bool)] = [:]
+        var visited = [Int](repeating: -1, count: roadPieces.count)
+        var speedCache: [Int64: (forward: Double?, backward: Double?)] = [:]
+        var distance = 0.0
+        while !roadGrid.isEmpty, distance < end, !Task.isCancelled {
+            let next = min(end, distance + stride)
+            let step = Int(distance / stride)
+            guard let midPoint = geometry.coordinate(at: (distance + next) / 2),
+                  let from = geometry.coordinate(at: distance), let to = geometry.coordinate(at: next) else { break }
+            let p = plane.point(midPoint), a = plane.point(from), b = plane.point(to)
+            let center = cell(p)
+            let dx = b.x - a.x, dy = b.y - a.y
+            let length = max(0.001, hypot(dx, dy))
+            var best: (score: Double, road: RoadPiece, forward: Bool)?
+            for x in (center.x - 1)...(center.x + 1) {
+                for y in (center.y - 1)...(center.y + 1) {
+                    for index in roadGrid[Cell(x: x, y: y)] ?? [] where visited[index] != step {
+                        visited[index] = step
+                        let road = roadPieces[index]
+                        let projection = project(p, onto: road.a, road.b)
+                        guard projection.offset < 28 else { continue }
+                        let rx = road.b.x - road.a.x, ry = road.b.y - road.a.y
+                        let dot = (dx * rx + dy * ry) / (length * max(0.001, hypot(rx, ry)))
+                        guard abs(dot) > 0.72 else { continue }
+                        let oneway = road.tags["oneway"]
+                        if dot < 0 {
+                            if oneway == "yes" || oneway == "1" || oneway == "true" { continue }
+                            if oneway == nil && (road.tags["highway"] == "motorway" || road.tags["junction"] == "roundabout") {
+                                continue
+                            }
+                        } else if oneway == "-1" { continue }
+                        let score = projection.offset + (1 - abs(dot)) * 20
+                        if let current = best, score > current.score ||
+                            (score == current.score && road.wayID >= current.road.wayID) { continue }
+                        best = (score, road, dot >= 0)
+                    }
                 }
-            } }
-            if let match=best {
-                matchedRoads[Int(distance/30)] = (match.wayID,match.tags["highway"] ?? "")
-                let directional=match.tags[match.forward ? "maxspeed:forward" : "maxspeed:backward"]
-                let known=parseSpeed(directional ?? match.tags["maxspeed"])
-                let speed=known ?? estimatedSpeed(for:match.tags["highway"] ?? "")
-                let segment=RouteSpeedSegment(startDistance:distance,endDistance:next,metersPerSecond:speed,isEstimated:known==nil)
-                if let previous=profile.last, abs(previous.endDistance-distance)<0.01,
-                   abs(previous.metersPerSecond-speed)<0.001, previous.isEstimated==segment.isEstimated {
-                    profile[profile.count-1].endDistance=next
-                } else { profile.append(segment) }
             }
-            distance=next
+            if let match = best {
+                let id = match.road.wayID, tags = match.road.tags
+                matchedRoads[step] = (id, match.forward)
+                if speedCache[id] == nil {
+                    let forward = parseSpeed(tags["maxspeed:forward"] ?? tags["maxspeed"])
+                    let backward = parseSpeed(tags["maxspeed:backward"] ?? tags["maxspeed"])
+                    speedCache[id] = (forward, backward)
+                }
+                let known = match.forward ? speedCache[id]?.forward : speedCache[id]?.backward
+                let speed = known ?? estimatedSpeed(for: tags["highway"] ?? "")
+                let segment = RouteSpeedSegment(startDistance: distance, endDistance: next,
+                                                metersPerSecond: speed, isEstimated: known == nil)
+                if let previous = profile.last, abs(previous.endDistance - distance) < 0.01,
+                   abs(previous.metersPerSecond - speed) < 0.001, previous.isEstimated == segment.isEstimated {
+                    profile[profile.count - 1].endDistance = next
+                } else {
+                    profile.append(segment)
+                }
+            }
+            distance = next
         }
         var candidates: [(distance:Double,id:Int64)] = []
-        if includeTrafficLights {
-            for element in elements where element.type == "node" && element.tags?["highway"] == "traffic_signals" {
-                guard let lat=element.lat, let lon=element.lon,
+        if !signals.isEmpty {
+            for element in signals {
+                guard !Task.isCancelled else { break }
+                guard let ways = nodeWays[element.id], let lat=element.lat, let lon=element.lon,
                       validCoordinate(latitude: lat, longitude: lon) else { continue }
                 let point=plane.point(.init(latitude:lat,longitude:lon))
                 var visits: [(Double,Double)] = []
-                for index in 1..<routeXY.count {
+                for index in 1..<routeXY.count where geometry.distances[index-1] < end {
                     let hit=project(point,onto:routeXY[index-1],routeXY[index])
                     guard hit.offset <= 24 else { continue }
                     let along=geometry.distances[index-1]+hit.fraction*(geometry.distances[index]-geometry.distances[index-1])
                     guard along>8,along<end-8 else { continue }
-                    if let road=matchedRoads[Int(along/30)] {
-                        if let ways=nodeWays[element.id], !ways.contains(road.id) { continue }
-                        if road.highway == "motorway", nodeWays[element.id]?.contains(road.id) != true { continue }
-                    }
+                    // A turn often puts the projected signal just *after* a
+                    // way split. Inspect the incoming road as well. Opposite
+                    // approaches, footpaths and overpasses must not stop us.
+                    let step = Int(along / stride)
+                    let direction = element.tags?["traffic_signals:direction"]
+                    guard [step - 1, step, step + 1].contains(where: { sample in
+                        guard let road = matchedRoads[sample], ways.contains(road.id) else { return false }
+                        if direction == "forward" { return road.forward }
+                        if direction == "backward" { return !road.forward }
+                        return true
+                    }) else { continue }
                     if let previous=visits.last, abs(previous.0-along)<50 {
                         if hit.offset<previous.1 { visits[visits.count-1]=(along,hit.offset) }
                     } else { visits.append((along,hit.offset)) }
@@ -444,18 +674,44 @@ enum RoadMetadataMatcher {
             retained.startDistance = max(end, old.startDistance)
             return retained
         }
-        updated.trafficLights=grouped.map { signal in
-            .init(distance:signal.distance,delaySeconds:delay(routeID:route.id,signalID:signal.id,visit:Int((signal.distance/100).rounded()),probability:probability))
+        let seed = route.roadSampleSeed ?? route.id
+        let previous = Dictionary(grouping: previousLights ?? route.trafficLights, by: \.sourceNode)
+        var visitCounts: [Int64: Int] = [:]
+        updated.trafficLights = grouped.map { signal in
+            // After trimming completed stops the first remaining visit might
+            // have been the second (or later) pass through this intersection.
+            let prior = previous[signal.id]?.first { abs($0.distance - signal.distance) < 2 }
+            let visit = max(visitCounts[signal.id, default: 0], prior?.sourceVisit ?? 0)
+            visitCounts[signal.id] = visit + 1
+            let identifier = signalID(routeID: seed, node: signal.id, visit: visit)
+            let wait = delay(routeID: seed, signalID: signal.id, visit: visit, probability: probability)
+            return .init(id: identifier, distance: signal.distance, delaySeconds: wait,
+                         sourceNode: signal.id, sourceVisit: visit)
         }
         if includeTrafficLights {
             updated.trafficLights += route.trafficLights.filter { $0.distance >= end - 8 }
             updated.trafficLights.sort { $0.distance < $1.distance }
         }
-        let known=profile.filter { !$0.isEstimated }.reduce(0) { $0+$1.endDistance-$1.startDistance }
-        let partial=end+1<geometry.length
-        let percent=end>0 ? Int((known/end*100).rounded()) : 0
-        let progress = partial ? "Partial road details (\(Int((end / geometry.length * 100).rounded()))% loaded)" : "Road details ready"
-        let notice="\(progress) · \(percent)% mapped limits" + (includeTrafficLights ? " · \(updated.trafficLights.count) mapped lights" : "") + ". Other speeds are estimates; light coverage may be incomplete."
-        return .init(route:updated,notice:notice,signalCount:updated.trafficLights.count)
+        let known = profile.filter { !$0.isEstimated }.reduce(0) { $0 + ($1.endDistance - $1.startDistance) }
+        let fraction = end > 0 ? min(1, known / end) : 0
+        let progress = geometry.length > 0 ? min(1, end / geometry.length) : 1
+        let detailSource: RoadDetailSource = profile.isEmpty && grouped.isEmpty ? .estimate : source
+        let status: String
+        if end + 1 < geometry.length {
+            status = "Partial road details (\(Int((progress * 100).rounded()))% loaded)"
+        } else {
+            switch detailSource {
+            case .estimate: status = route.speedHints.isEmpty ? "Fallback speed" : "Estimated road speeds"
+            case .offline: status = "On-device road data"
+            case .online, .combined: status = "Road details ready"
+            }
+        }
+        let lights = updated.trafficLights.count
+        let notice = "\(status) · \(Int((fraction * 100).rounded()))% mapped limits"
+            + (includeTrafficLights ? " · \(lights) mapped \(lights == 1 ? "light" : "lights")" : "")
+        var result = TrafficLightPlanResult(route: updated, notice: notice, signalCount: lights, source: detailSource,
+                                            mappedLimitFraction: fraction, progress: progress)
+        result.locateSignals(on: geometry)
+        return result
     }
 }

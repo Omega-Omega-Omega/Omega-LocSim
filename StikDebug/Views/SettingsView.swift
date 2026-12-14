@@ -3,11 +3,12 @@
 //
 //  Created by Stephen on 3/27/25.
 
+import Darwin
 import SwiftUI
 import UIKit
 
 private enum SettingsLinks {
-    static let githubStars = URL(string: "https://github.com/Omega-Omega-Omega/Omega-LocSim")!
+    static let github = URL(string: "https://github.com/Omega-Omega-Omega/Omega-LocSim")!
     static let upstream = URL(string: "https://github.com/StikDebug/StikDebug")!
     static let pairingFileGuide = URL(string: "https://github.com/StikDebug/StikDebug-Guide/blob/main/pairing_file.md")!
     static let localDevVPN = URL(string: "https://apps.apple.com/us/app/localdevvpn/id6755608044")!
@@ -17,463 +18,466 @@ private enum SettingsLinks {
 struct SettingsView: View {
     var onClose: (() -> Void)? = nil
 
-    init(onClose: (() -> Void)? = nil) { self.onClose = onClose }
-    @AppStorage(UserDefaults.Keys.txmOverride) private var overrideTXMDetection = false
-    @AppStorage(UserDefaults.Keys.confirmExternalJITRequests) private var confirmExternalJITRequests = true
+    @ObservedObject private var tunnel = TunnelManager.shared
     @AppStorage("routeSpeedUsesMPH") private var usesMPH = true
     @AppStorage("keepAliveAudio") private var keepAliveAudio = true
     @AppStorage("keepAliveLocation") private var keepAliveLocation = true
-    @AppStorage(UserDefaults.Keys.targetDeviceIP) private var targetDeviceIP = DeviceConnectionContext.defaultTargetIPAddress
-    @AppStorage("TunnelRemotePairingPort") private var remotePairingPortOverride = ""
-    @AppStorage(UserDefaults.Keys.mallocDebug) private var mallocDebug = false
-
-    private enum ConnectionField: Hashable {
-        case address
-        case port
-    }
-
-    @FocusState private var focusedConnectionField: ConnectionField?
-    @State private var targetDeviceIPInput = ""
-    @State private var remotePairingPortInput = ""
-    @State private var automaticPortPlaceholder = "Discovering…"
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var hasPairingFile = false
+    @State private var connecting = false
+    @State private var showReplaceConfirmation = false
     @State private var isShowingPairingFilePicker = false
     @State private var isImportingFile = false
-    @State private var pairingImportMessage: (text: String, isError: Bool)?
-    @State private var showDDIConfirmation = false
-    @State private var isRedownloadingDDI = false
-    @State private var ddiDownloadProgress: Double = 0.0
-    @State private var ddiStatusMessage: String = ""
-    @State private var ddiResultMessage: (text: String, isError: Bool)?
+    @State private var importError: String?
 
-    private var appVersion: String {
-        let marketingVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        return marketingVersion
-    }
+    init(onClose: (() -> Void)? = nil) { self.onClose = onClose }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    brandHeader
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        .listRowSeparator(.hidden)
+                    connectionSummary
+                    pairingActions
+                } footer: {
+                    if let importError {
+                        SettingsFeedback(message: importError, isError: true)
+                    } else if !hasPairingFile {
+                        Text("Omega needs a pairing file for this device to simulate its location.")
+                    } else if !tunnel.isConnected && !connecting {
+                        Text("Turn on your local VPN, then tap Connect.")
+                    }
                 }
+                .animation(OmegaMotion.detail(reduceMotion: reduceMotion), value: status)
+                .animation(OmegaMotion.fade(reduceMotion: reduceMotion), value: importError)
 
                 Section {
-                    sourceLink
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                        .listRowSeparator(.hidden)
-                }
-
-                Section {
-                    Picker("Measurement System", selection: $usesMPH) {
+                    Picker(selection: $usesMPH) {
                         Text("US Imperial").tag(true)
                         Text("Metric").tag(false)
+                    } label: {
+                        Label("Units", systemImage: "ruler")
                     }
-                } header: { Text("Units") } footer: {
-                    Text(usesMPH ? "Distances in miles and feet. Speeds in mph." : "Distances in kilometers and meters. Speeds in km/h.")
+                    .accessibilityIdentifier("settings.units")
+                } footer: {
+                    Text(usesMPH ? "Miles, feet and miles per hour." : "Kilometers, meters and kilometers per hour.")
+                        .contentTransition(.opacity)
+                        .animation(OmegaMotion.fade(reduceMotion: reduceMotion), value: usesMPH)
                 }
 
-                Section("Pairing File") {
-                    pairingImportButton
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                        .listRowSeparator(.hidden)
-
-                    if isImportingFile {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Importing pairing file…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if let pairingImportMessage {
-                        Label(
-                            pairingImportMessage.text,
-                            systemImage: pairingImportMessage.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(pairingImportMessage.isError ? .red : .green)
-                    }
-                }
+                backgroundSection
 
                 Section {
-                    Toggle(isOn: $keepAliveAudio) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Silent Audio")
-                            Text("Uses silent audio to support background simulation.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                    NavigationLink {
+                        AdvancedSettings()
+                    } label: {
+                        Label("Advanced", systemImage: "slider.horizontal.3")
                     }
-                    .onChange(of: keepAliveAudio) { _, enabled in
-                        handleAudioKeepAliveChange(enabled)
+                    NavigationLink {
+                        AboutOmega()
+                    } label: {
+                        Label("Help & About", systemImage: "questionmark.circle")
                     }
-
-                    Toggle(isOn: $keepAliveLocation) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Background Location")
-                            Text("Uses low-accuracy location to stay alive when an activity needs it.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    .onChange(of: keepAliveLocation) { _, enabled in
-                        handleLocationKeepAliveChange(enabled)
-                    }
-
-                } header: {
-                    Text("Background Keep-Alive")
-                }
-
-                Section("Advanced") {
-                    HStack {
-                        Text("Target Device IP")
-                        Spacer()
-                        TextField(DeviceConnectionContext.defaultTargetIPAddress, text: $targetDeviceIPInput)
-                            .multilineTextAlignment(.trailing)
-                            .foregroundStyle(.secondary)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                            .keyboardType(.decimalPad)
-                            .focused($focusedConnectionField, equals: .address)
-                            .frame(maxWidth: 160)
-                    }
-                    HStack {
-                        Text("Remote Pairing Port")
-                        Spacer()
-                        TextField(automaticPortPlaceholder, text: $remotePairingPortInput)
-                            .multilineTextAlignment(.trailing)
-                            .foregroundStyle(.secondary)
-                            .keyboardType(.numberPad)
-                            .focused($focusedConnectionField, equals: .port)
-                            .frame(maxWidth: 160)
-                    }
-                    Button { openAppFolder() } label: {
-                        Label("App Folder", systemImage: "folder")
-                    }.foregroundStyle(.primary)
-                    Button { showDDIConfirmation = true } label: {
-                        Label("Redownload DDI", systemImage: "arrow.down.circle")
-                    }.foregroundStyle(.primary).disabled(isRedownloadingDDI)
-                    if isRedownloadingDDI {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ProgressView(value: ddiDownloadProgress, total: 1.0)
-                            Text(ddiStatusMessage).font(.caption).foregroundStyle(.secondary)
-                        }
-                    } else if let result = ddiResultMessage {
-                        Text(result.text).font(.caption).foregroundStyle(result.isError ? .red : .green)
-                    }
-                }
-
-                Section("Road Data") {
-                    Link("© OpenStreetMap contributors", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
-                    Link("Road Data Backup & Privacy", destination: URL(string: "https://overpass.private.coffee/")!)
-                    Text("Mapped speed limits when available; estimates otherwise. Simulation only.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-
-                Section("Help") {
-                    Link(destination: SettingsLinks.pairingFileGuide) {
-                        Label("Pairing File Guide", systemImage: "questionmark.circle")
-                    }
-                    Link(destination: SettingsLinks.localDevVPN) {
-                        Label("Download LocalDevVPN", systemImage: "arrow.down.circle")
-                    }
-                    Link(destination: SettingsLinks.discord) {
-                        Label("Discord Support", systemImage: "bubble.left.and.bubble.right")
-                    }
-                }
-
-                Section {
-                    Text(versionFooter)
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .listRowBackground(Color.clear)
                 }
             }
-            .navigationTitle("Omega Settings")
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if let onClose {
-                    ToolbarItem(placement: .confirmationAction) { Button("Done", action: onClose) }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done", systemImage: "checkmark", action: onClose)
+                            .labelStyle(.iconOnly)
+                            .disabled(isImportingFile)
+                    }
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(KeyboardTapDismissal())
-            .scrollDismissesKeyboard(.interactively)
+            .onAppear { refreshPairingFile() }
         }
-        .onAppear {
-            targetDeviceIPInput = targetDeviceIP
-            remotePairingPortInput = remotePairingPortOverride
+        .interactiveDismissDisabled(isImportingFile)
+        .onReceive(tunnel.$isConnected.dropFirst()) { _ in connecting = false }
+        .onReceive(NotificationCenter.default.publisher(for: .pairingFileImported)) { _ in
+            refreshPairingFile()
+            importError = nil
         }
-        .task {
-            let result = await Task.detached {
-                RemotePairingPortResolver.discover()
-            }.value
-            automaticPortPlaceholder = result.source == "Bonjour"
-                ? "Bonjour (\(result.port))"
-                : "Fallback (\(result.port))"
-        }
-        .onChange(of: focusedConnectionField) { _, field in
-            if field == nil {
-                applyConnectionSettings()
-            }
-        }
-        .onDisappear {
-            applyConnectionSettings()
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ShowPairingFilePicker"))) { _ in
+            requestImport()
         }
         .fileImporter(
             isPresented: $isShowingPairingFilePicker,
-            allowedContentTypes: PairingFileStore.supportedContentTypes,
-            allowsMultipleSelection: false
+            allowedContentTypes: PairingFileStore.supportedContentTypes
         ) { result in
             switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-
-                let fileManager = FileManager.default
-                isImportingFile = true
-                pairingImportMessage = nil
-
-                do {
-                    try PairingFileStore.importFromPicker(url, fileManager: fileManager)
-                    isImportingFile = false
-                    pairingImportMessage = ("Imported successfully", false)
-                    startTunnelInBackground()
-                    schedulePairingStatusDismiss()
-                } catch {
-                    isImportingFile = false
-                    pairingImportMessage = ("Import failed: \(error.localizedDescription)", true)
-                    schedulePairingStatusDismiss()
-                }
+            case .success(let url):
+                importPairingFile(url)
             case .failure(let error):
-                isImportingFile = false
-                pairingImportMessage = ("Import failed: \(error.localizedDescription)", true)
-                schedulePairingStatusDismiss()
+                if (error as? CocoaError)?.code != .userCancelled { importError = error.localizedDescription }
             }
         }
-        .confirmationDialog("Redownload DDI Files?", isPresented: $showDDIConfirmation, titleVisibility: .visible) {
-            Button("Redownload", role: .destructive) {
-                redownloadDDIPressed()
+    }
+
+    private var status: String {
+        if isImportingFile { return "Importing pairing file…" }
+        if connecting { return "Connecting…" }
+        if tunnel.isConnected { return "Connected" }
+        return hasPairingFile ? "Pairing file saved" : "Pairing file needed"
+    }
+
+    private var connectionSummary: some View {
+        let stacked = typeSize >= .xxLarge
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            HStack(spacing: 12) {
+                Image("OmegaLocSimBrand")
+                    .resizable().aspectRatio(contentMode: .fit)
+                    .frame(width: 54, height: 54)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Omega LocSim").font(.headline)
+                    HStack(spacing: 6) {
+                        if connecting || isImportingFile {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                        } else if tunnel.isConnected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green).accessibilityHidden(true)
+                        }
+                        Text(status).contentTransition(.opacity)
+                    }
+                    .font(.subheadline).foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("settings.connection")
+            if hasPairingFile && !tunnel.isConnected && !isImportingFile && !connecting {
+                if !stacked { Spacer(minLength: 0) }
+                Button("Connect") {
+                    connecting = true
+                    tunnel.start()
+                }
+                .modifier(ConnectionButtonStyle())
+                .controlSize(.large)
+                .accessibilityIdentifier("settings.connect")
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    @ViewBuilder private var pairingActions: some View {
+        Button(action: requestImport) {
+            Label("Import Pairing File", systemImage: "doc.badge.plus")
+        }
+        .accessibilityIdentifier("settings.importPairing")
+        .disabled(isImportingFile)
+        .confirmationDialog("Replace the pairing file?", isPresented: $showReplaceConfirmation, titleVisibility: .visible) {
+            Button("Choose File", role: .destructive) { isShowingPairingFilePicker = true }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text("Existing DDI files will be removed before downloading fresh copies.")
+            Text("Choosing a file replaces the one Omega uses. Only import a file you trust for this device.")
         }
     }
 
-    private var brandHeader: some View {
-        VStack(spacing: 12) {
-            Image("OmegaLocSimBrand")
-                .resizable().aspectRatio(contentMode: .fit)
-                .frame(width: 80, height: 80)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .accessibilityHidden(true)
-            Text("Omega LocSim")
-                .font(.title2.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-            Link("Built on StikDebug", destination: SettingsLinks.upstream)
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 24)
-        .padding(.horizontal, 20)
-        .modifier(SettingsGlassSurface())
+    private func refreshPairingFile() {
+        hasPairingFile = FileManager.default.fileExists(atPath: PairingFileStore.url.path)
     }
 
-    @ViewBuilder
-    private var sourceLink: some View {
-        if #available(iOS 26.0, *) {
-            sourceLinkContent.buttonStyle(.glass)
-        } else {
-            sourceLinkContent.buttonStyle(.bordered)
-        }
+    private func requestImport() {
+        guard !isImportingFile else { return }
+        refreshPairingFile()
+        if hasPairingFile { showReplaceConfirmation = true }
+        else { isShowingPairingFilePicker = true }
     }
 
-    private var sourceLinkContent: some View {
-        Link(destination: SettingsLinks.githubStars) {
-            Label("Omega Source", systemImage: "chevron.left.forwardslash.chevron.right")
-                .frame(maxWidth: .infinity, minHeight: 44)
-        }
-        .controlSize(.large)
-    }
-
-    @ViewBuilder
-    private var pairingImportButton: some View {
-        if #available(iOS 26.0, *) {
-            pairingImportButtonContent.buttonStyle(.glassProminent)
-        } else {
-            pairingImportButtonContent.buttonStyle(.borderedProminent)
+    private func importPairingFile(_ url: URL) {
+        importError = nil
+        isImportingFile = true
+        Task { @MainActor in
+            defer { isImportingFile = false }
+            do {
+                // Files can download the chosen item from iCloud. Keep the sheet responsive.
+                try await Task.detached(priority: .userInitiated) {
+                    try PairingFileStore.importFromPicker(url)
+                }.value
+                refreshPairingFile()
+                NotificationCenter.default.post(name: .pairingFileImported, object: nil)
+                AccessibilityNotification.Announcement("Pairing file imported.").post()
+                tunnel.restart()
+                connecting = hasPairingFile && !tunnel.isConnected
+            } catch {
+                importError = "Couldn’t import the pairing file. \(error.localizedDescription)"
+            }
         }
     }
 
-    private var pairingImportButtonContent: some View {
-        Button { isShowingPairingFilePicker = true } label: {
-            Label("Import Pairing File", systemImage: "doc.badge.plus")
-                .frame(maxWidth: .infinity, minHeight: 48)
+    private var backgroundSection: some View {
+        Section {
+            Toggle(isOn: $keepAliveAudio) {
+                Label("Silent Audio", systemImage: "speaker.slash")
+            }
+            .onChange(of: keepAliveAudio) { _, enabled in
+                if !enabled, !keepAliveLocation {
+                    keepAliveLocation = true
+                    BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
+                }
+                updateBackgroundServices()
+            }
+
+            Toggle(isOn: $keepAliveLocation) {
+                Label("Background Location", systemImage: "location")
+            }
+            .onChange(of: keepAliveLocation) { _, enabled in
+                if enabled {
+                    BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
+                } else if !keepAliveAudio {
+                    keepAliveAudio = true
+                }
+                updateBackgroundServices()
+            }
+        } header: {
+            Text("Background Simulation")
+        } footer: {
+            Text("Silent audio and low-accuracy location updates help Omega keep running when you switch apps. At least one stays on.")
         }
-        .controlSize(.large)
-        .disabled(isImportingFile)
     }
 
-    private func applyConnectionSettings() {
-        let address = targetDeviceIPInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let port = remotePairingPortInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard address != targetDeviceIP || port != remotePairingPortOverride else { return }
-        targetDeviceIP = address
-        remotePairingPortOverride = port
-        TunnelManager.shared.restart()
-    }
-
-    private var versionFooter: String {
-        let processInfo = ProcessInfo.processInfo
-        let txmLabel: String
-        if processInfo.isTXMOverridden {
-            txmLabel = "TXM (Override)"
-        } else {
-            txmLabel = processInfo.hasTXM ? "TXM" : "Non TXM"
-        }
-        return "Version \(appVersion) • iOS \(UIDevice.current.systemVersion) • \(txmLabel)"
-    }
-
-    private func handleAudioKeepAliveChange(_ enabled: Bool) {
-        if !enabled, !keepAliveLocation {
-            keepAliveLocation = true
-            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
-        }
+    private func updateBackgroundServices() {
         BackgroundAudioManager.shared.configurationDidChange()
         BackgroundLocationManager.shared.configurationDidChange()
     }
+}
 
-    private func handleLocationKeepAliveChange(_ enabled: Bool) {
-        if enabled {
-            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
-        } else if !keepAliveAudio {
-            keepAliveAudio = true
+private struct ConnectionButtonStyle: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26, *), !reduceTransparency {
+            content.buttonStyle(.glass)
+        } else {
+            content.buttonStyle(.bordered)
         }
-        BackgroundAudioManager.shared.configurationDidChange()
-        BackgroundLocationManager.shared.configurationDidChange()
     }
+}
 
-    // MARK: - Business Logic
+private struct AdvancedSettings: View {
+    private enum Field { case address, port }
+
+    @AppStorage(UserDefaults.Keys.targetDeviceIP) private var targetDeviceIP = DeviceConnectionContext.defaultTargetIPAddress
+    @AppStorage("TunnelRemotePairingPort") private var portOverride = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var focusedField: Field?
+    @State private var address = ""
+    @State private var port = ""
+    @State private var automaticPort = "Discovering…"
+    @State private var showDDIConfirmation = false
+    @ObservedObject private var download = DiskImageDownload.shared
+
+    private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedPort: String { port.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var committedAddress: String { targetDeviceIP.isEmpty ? DeviceConnectionContext.defaultTargetIPAddress : targetDeviceIP }
+    private var effectiveAddress: String { trimmedAddress.isEmpty ? DeviceConnectionContext.defaultTargetIPAddress : trimmedAddress }
+    private var modified: Bool { effectiveAddress != committedAddress || trimmedPort != portOverride }
+    private var addressValid: Bool {
+        var value = in_addr()
+        return inet_pton(AF_INET, effectiveAddress, &value) == 1
+    }
+    private var portValid: Bool { trimmedPort.isEmpty || (UInt16(trimmedPort) ?? 0) > 0 }
+
+    var body: some View {
+        Form {
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Target Device IP").font(.subheadline).foregroundStyle(.secondary)
+                    TextField(DeviceConnectionContext.defaultTargetIPAddress, text: $address)
+                        .keyboardType(.numbersAndPunctuation)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField, equals: .address)
+                        .accessibilityLabel("Target Device IP")
+                        .onSubmit { focusedField = .port }
+                    if !addressValid && focusedField != .address {
+                        SettingsFeedback(message: "Enter an IPv4 address, or clear the field to use the default.", isError: true)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Remote Pairing Port").font(.subheadline).foregroundStyle(.secondary)
+                    TextField(automaticPort, text: $port)
+                        .keyboardType(.numberPad)
+                        .focused($focusedField, equals: .port)
+                        .accessibilityLabel("Remote Pairing Port")
+                    if !portValid && focusedField != .port {
+                        SettingsFeedback(message: "Use a port from 1 to 65535, or clear the field for automatic discovery.", isError: true)
+                    }
+                }
+                Button("Use Defaults") {
+                    focusedField = nil
+                    address = DeviceConnectionContext.defaultTargetIPAddress
+                    port = ""
+                }
+                .disabled(effectiveAddress == DeviceConnectionContext.defaultTargetIPAddress && trimmedPort.isEmpty)
+            } header: {
+                Text("Connection")
+            } footer: {
+                Text("Leave the port blank for automatic discovery. Tap Apply to reconnect with your changes.")
+            }
+            .animation(OmegaMotion.fade(reduceMotion: reduceMotion), value: focusedField)
+
+            Section {
+                Button { openAppFolder() } label: {
+                    Label("Open App Folder", systemImage: "folder")
+                }
+                Button { showDDIConfirmation = true } label: {
+                    Label("Redownload DDI", systemImage: "arrow.down.circle")
+                }
+                .disabled(download.running)
+                .confirmationDialog("Redownload DDI files?", isPresented: $showDDIConfirmation, titleVisibility: .visible) {
+                    Button("Redownload", role: .destructive) { download.start() }
+                    Button("Cancel", role: .cancel) { }
+                } message: {
+                    Text("Omega will remove the existing developer disk image files before downloading replacements.")
+                }
+                if download.running {
+                    ProgressView(value: download.progress) {
+                        Text(download.status).font(.footnote)
+                    }
+                } else if !download.status.isEmpty {
+                    SettingsFeedback(message: download.status, isError: download.failed)
+                }
+            } header: {
+                Text("Files")
+            } footer: {
+                Text("If the developer disk image (DDI) can’t mount, try downloading it again.")
+            }
+            .animation(OmegaMotion.fade(reduceMotion: reduceMotion), value: download.running)
+        }
+        .navigationTitle("Advanced")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Apply") {
+                    focusedField = nil
+                    targetDeviceIP = effectiveAddress
+                    portOverride = trimmedPort
+                    TunnelManager.shared.restart()
+                }
+                .disabled(!modified || !addressValid || !portValid)
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { focusedField = nil }
+            }
+        }
+        .onAppear {
+            address = committedAddress
+            port = portOverride
+        }
+        .task {
+            // Only discover when someone wants to inspect the advanced connection.
+            let result = await Task.detached { RemotePairingPortResolver.discover() }.value
+            guard !Task.isCancelled else { return }
+            automaticPort = result.source == "Bonjour" ? "Bonjour (\(result.port))" : "Fallback (\(result.port))"
+        }
+    }
 
     private func openAppFolder() {
         guard let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let path = documentsURL.absoluteString.replacingOccurrences(of: "file://", with: "shareddocuments://")
-        if let url = URL(string: path) {
-            UIApplication.shared.open(url, options: [:], completionHandler: nil)
-        }
+        if let url = URL(string: path) { UIApplication.shared.open(url) }
     }
+}
 
-    private func redownloadDDIPressed() {
-        guard !isRedownloadingDDI else { return }
+// Keep progress and the in-flight guard when navigating back or reopening Settings.
+@MainActor
+private final class DiskImageDownload: ObservableObject {
+    static let shared = DiskImageDownload()
+    @Published private(set) var running = false
+    @Published private(set) var progress = 0.0
+    @Published private(set) var status = ""
+    @Published private(set) var failed = false
+
+    func start() {
+        guard !running else { return }
+        running = true
+        progress = 0
+        failed = false
+        status = "Preparing download…"
         Task {
-            await MainActor.run {
-                isRedownloadingDDI = true
-                ddiDownloadProgress = 0
-                ddiStatusMessage = "Preparing download…"
-                ddiResultMessage = nil
-            }
+            defer { running = false }
             do {
                 try await redownloadDDI { progress, status in
                     Task { @MainActor in
-                        self.ddiDownloadProgress = progress
-                        self.ddiStatusMessage = status
+                        guard self.running else { return }
+                        self.progress = progress
+                        self.status = status
                     }
                 }
-                await MainActor.run {
-                    isRedownloadingDDI = false
-                    ddiResultMessage = ("DDI files refreshed successfully.", false)
-                }
+                status = "Developer disk image downloaded."
             } catch {
-                await MainActor.run {
-                    isRedownloadingDDI = false
-                    ddiResultMessage = ("Failed to redownload DDI files: \(error.localizedDescription)", true)
-                }
-            }
-        }
-        scheduleDDIStatusDismiss()
-    }
-
-    private func schedulePairingStatusDismiss() {
-        Task {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            await MainActor.run {
-                if !isImportingFile {
-                    pairingImportMessage = nil
-                }
-            }
-        }
-    }
-
-    private func scheduleDDIStatusDismiss() {
-        Task {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            await MainActor.run {
-                if !isRedownloadingDDI {
-                    ddiResultMessage = nil
-                }
+                failed = true
+                status = "Couldn’t download the developer disk image. \(error.localizedDescription)"
             }
         }
     }
 }
 
-private struct SettingsGlassSurface: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+private struct SettingsFeedback: View {
+    let message: String
+    let isError: Bool
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
-        if reduceTransparency {
-            content.background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
-        } else if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: shape)
-        } else {
-            content.background(.regularMaterial, in: shape)
+    var body: some View {
+        Label {
+            Text(message).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(isError ? .red : .green)
         }
+        .font(.footnote)
+        .foregroundStyle(.primary)
+        .onAppear { AccessibilityNotification.Announcement(message).post() }
     }
 }
 
-private struct KeyboardTapDismissal: UIViewRepresentable {
-    func makeUIView(context: Context) -> DismissalView {
-        DismissalView()
+private struct AboutOmega: View {
+    private var versionFooter: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let process = ProcessInfo.processInfo
+        let txm = process.isTXMOverridden ? "TXM (Override)" : (process.hasTXM ? "TXM" : "Non TXM")
+        return "Omega LocSim \(version) • iOS \(UIDevice.current.systemVersion) • \(txm)"
     }
 
-    func updateUIView(_ uiView: DismissalView, context: Context) {}
-
-    final class DismissalView: UIView, UIGestureRecognizerDelegate {
-        private weak var attachedWindow: UIWindow?
-        private lazy var tapRecognizer: UITapGestureRecognizer = {
-            let recognizer = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
-            recognizer.cancelsTouchesInView = false
-            recognizer.delegate = self
-            return recognizer
-        }()
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            attachedWindow?.removeGestureRecognizer(tapRecognizer)
-            attachedWindow = window
-            window?.addGestureRecognizer(tapRecognizer)
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            var view = touch.view
-            while let current = view {
-                if current is UITextField || current is UITextView || current is UIInputView {
-                    return false
+    var body: some View {
+        Form {
+            Section("Help") {
+                Link(destination: SettingsLinks.pairingFileGuide) {
+                    Label("Pairing File Guide", systemImage: "questionmark.circle")
                 }
-                view = current.superview
+                Link(destination: SettingsLinks.localDevVPN) {
+                    Label("Download LocalDevVPN", systemImage: "arrow.down.circle")
+                }
+                Link(destination: SettingsLinks.discord) {
+                    Label("Discord Support", systemImage: "bubble.left.and.bubble.right")
+                }
             }
-            return true
-        }
 
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            true
-        }
+            Section {
+                Link("© OpenStreetMap contributors", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                Link("Road Data Backup & Privacy", destination: URL(string: "https://overpass.private.coffee/")!)
+            } header: {
+                Text("Road Data")
+            } footer: {
+                Text("With Online Road Details on, Omega sends coordinates for sections with limited coverage to Overpass or Private.coffee. These coordinates can reveal your trip. Speed and light estimates are for simulation only.")
+            }
 
-        @objc private func dismissKeyboard() {
-            window?.endEditing(true)
+            Section {
+                Link("Omega Source", destination: SettingsLinks.github)
+                Link("Built on StikDebug", destination: SettingsLinks.upstream)
+            } header: {
+                Text("Open Source")
+            } footer: {
+                Text(versionFooter)
+            }
         }
+        .navigationTitle("Help & About")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

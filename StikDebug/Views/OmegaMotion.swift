@@ -3,12 +3,20 @@ import SwiftUI
 /// Shared presentation timing. Keep these animations attached to discrete UI
 /// changes, never to the location session or the complete map view's updates.
 enum OmegaMotion {
+    static func content(reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .scale(scale: 0.975, anchor: .top)).combined(with: .offset(y: 12)),
+            removal: .opacity.combined(with: .scale(scale: 0.985, anchor: .top)).combined(with: .offset(y: -6))
+        )
+    }
+
     static func panel(reduceMotion: Bool) -> Animation {
-        reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.38, dampingFraction: 0.88)
+        reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.38, extraBounce: 0.025)
     }
 
     static func detail(reduceMotion: Bool) -> Animation {
-        reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.92)
+        reduceMotion ? .easeOut(duration: 0.12) : .snappy(duration: 0.28, extraBounce: 0.01)
     }
 
     static func fade(reduceMotion: Bool) -> Animation {
@@ -48,8 +56,9 @@ struct OmegaQuietButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .opacity(isEnabled ? (configuration.isPressed ? 0.62 : 1) : 0.4)
-            .animation(OmegaMotion.fade(reduceMotion: reduceMotion), value: configuration.isPressed)
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.975 : 1)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.68 : 1) : 0.4)
+            .animation(configuration.isPressed ? .easeOut(duration: 0.09) : OmegaMotion.detail(reduceMotion: reduceMotion), value: configuration.isPressed)
     }
 }
 

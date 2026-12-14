@@ -104,6 +104,56 @@ struct RoutePlannerTests {
         #expect(route.stops.map(\.id) == requestedStops.map(\.id))
     }
 
+    @Test func mapKitHintsFollowCachedLegsAndRebaseWithoutPretendingToBePostedLimits() async throws {
+        let requested = stops + [SimulationStop(title: "Further", coordinate: .init(latitude: 33.02, longitude: -112))]
+        var calls = 0
+        let planner = RoutePlanner { start, end in
+            calls += 1
+            let points = [start.coordinate, end.coordinate]
+            let request = ControlledRouteLeg(readyCoordinates: points)
+            let length = RouteGeometry(points).length
+            request.estimate = RouteLegEstimate(distance: length, expectedTravelTime: length / Double(calls * 10),
+                                                hasHighways: false, stepDistances: [length])
+            return request
+        }
+        let first = try await planner.calculate(stops: requested)
+        let cached = try await planner.calculate(stops: requested)
+        #expect(calls == 2)
+        #expect(cached.speedSegments.isEmpty)
+        #expect(cached.speedHints == first.speedHints)
+        #expect(cached.speedHints.allSatisfy { $0.isEstimated })
+        try #require(cached.speedHints.count == 2)
+        #expect(cached.speedHints[0].endDistance == cached.stopDistances[0])
+        #expect(cached.speedHints[1].startDistance == cached.stopDistances[0])
+        let live = try #require(cached.rebased(at: requested[1].coordinate, omittingStopIDs: [requested[1].id]))
+        #expect(live.id != cached.id)
+        #expect(live.roadSampleSeed == cached.id)
+        let trimmedAgain = try #require(live.rebased(at: requested[1].coordinate))
+        #expect(trimmedAgain.id != live.id)
+        #expect(trimmedAgain.roadSampleSeed == cached.id)
+        try #require(live.speedHints.count == 1)
+        #expect(live.speedHints[0].startDistance == 0)
+        #expect(live.speedHints[0].endDistance == live.distance)
+        #expect(abs(live.speedHints[0].metersPerSecond - 20) < 1e-6)
+    }
+
+    @Test func mapKitEstimatesSplitHighwayApproachesAndDeclineUnreliableInputs() throws {
+        let highway = RouteLegEstimate(distance: 6_000, expectedTravelTime: 240, hasHighways: true,
+                                       stepDistances: [350, 150, 5_000, 500])
+        let hints = highway.speedHints(from: 0, to: 6_000)
+        try #require(hints.count == 3)
+        #expect(hints.map(\.endDistance) == [500, 5_500, 6_000])
+        #expect(hints[1].metersPerSecond > hints[0].metersPerSecond)
+        #expect(hints.allSatisfy { $0.isEstimated })
+        let duration = RouteSpeedProfile(segments: hints, length: 6_000).duration(from: 0, to: 6_000, fallbackSpeed: 1)
+        #expect(abs(duration - 240) < 0.001)
+        #expect(highway.speedHints(from: 0, to: 600).isEmpty)
+        for time in [0.0, -1, .infinity, .nan, 1, 10_000] {
+            let invalid = RouteLegEstimate(distance: 6_000, expectedTravelTime: time, hasHighways: false, stepDistances: [])
+            #expect(invalid.speedHints(from: 0, to: 6_000).isEmpty)
+        }
+    }
+
     private func expectCancellation(of task: Task<PlannedRoute, Error>) async {
         switch await task.result {
         case .success:
@@ -116,6 +166,7 @@ struct RoutePlannerTests {
 
 @MainActor
 private final class ControlledRouteLeg: RouteLegRequest {
+    var estimate: RouteLegEstimate?
     private let readyCoordinates: [CLLocationCoordinate2D]?
     private var result: CheckedContinuation<[CLLocationCoordinate2D], Error>?
     private var startWaiter: CheckedContinuation<Void, Never>?

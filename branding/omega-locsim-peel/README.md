@@ -1,13 +1,22 @@
-# Complete map, shared peel mask, centered Omega
+# Omega LocSim in Icon Composer
 
-Version 3.2.6 (build 8). Active document: `../../StikDebug/OmegaLocSimPeel.icon`.
+Open [OmegaLocSimPeel.icon](../../StikDebug/OmegaLocSimPeel.icon) in Apple Icon Composer. It contains **41 separate vector layers** across four editable groups. The [complete map](CompleteMap.icon) contains the same 17 navigation and street elements before the peel is applied.
 
-The complete reference-inspired map is built from 18 independent vector elements in `CompleteMap.icon`. The production icon applies exactly the same peel path to each, including the navigation medallion. Two separate vectors form the peel underside/lip, with native Composer shadow. The schematic has an Omega outline and 19 individual guides: 40 total layers in four groups. No raster artwork or embedded image is used by either document.
+- **Curled edge** adds a lip, rounded underside, highlight and reflection. The group casts the fold shadow.
+- **Navigation lens** builds the raised blue dial and arrow at (307, 316) on a 1024-point canvas. Independent reflections sit over the roads.
+- **Map sheet** supplies the streets, junction, parks, colored districts, and blue route. The same curved clip path applies to both map and lens.
+- **Omega engineering drawing** uses a symmetric Ω centered at (512, 512) with bounds x=156…868 and y=190…834, a translucent fill, construction circles, diagonals and individual grid lines.
 
-The Omega has a symmetric outline around x=512. Its geometric bounds are x=140...884, y=182...842, centered at (512,512). The reveal is asymmetric but does not move or distort the underlying Omega.
+The blue drawing surface stays blue in Default and Dark. Dark changes the streets to graphite. The system renders the clear and tinted variants. The document has no flattened images or baked outer border. The PNGs in the app asset catalog are exported fallbacks and in-app artwork.
 
-Native fill specializations define both Default and Dark. A simultaneous base fill overrides specializations, so no layer uses both. Dark map areas are charcoal, the corridor/lens blue, and arrow/Omega white. Native glass, translucency and shadows supply the surface treatment. Fine schematic guides use plain vectors for clarity.
+## Rebuild
 
-Reviewed complete-map and peeled light/dark exports, plus clear/tinted modes and 60-pixel previews. Opened and saved in Icon Composer. Build 8 is packaged but not installed; the phone remains disconnected. Settings and compatibility PNGs are generated outputs, not source artwork. Historical designs remain in Git history and `previous-flattened.icon`.
+The generator uses Node without third-party packages. Run these commands from this directory on a Mac with Xcode installed.
 
-The navigation medallion and arrow move up 100 canvas units as one assembly. The peel boundary reveals roughly 80 more units at the left edge and 70 around its midpoint. The blue blueprint gradient and guide colors now match in Default and Dark appearances; the map face retains its charcoal dark palette. Omega geometry remains unchanged.
+```sh
+output="$(mktemp -d)"
+node compose.mjs "$output"
+open -a "Icon Composer" "$output/OmegaLocSimPeel.icon"
+```
+
+After making changes, inspect Default, Dark, Clear Light, Clear Dark and Tinted Dark at 60 and 1024 pixels. Keep the production document name and asset-catalog build setting in sync. The app target uses `OmegaLocSimPeel` for both Debug and Release.
