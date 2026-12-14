@@ -1,0 +1,25 @@
+{
+  "omega-locsim": {
+    "name": "Omega LocSim",
+    "bundleIdentifier": "com.omega.locsim",
+    "iconPath": "StikDebug/Assets.xcassets/OmegaLocSim.appiconset/icon-1024.png",
+    "entitlementPaths": ["StikDebug/StikDebug.entitlements"],
+    "subtitle": "Simulate a location or follow a route.",
+    "description": "Drop a pin, search by address or coordinates, or plan a trip with multiple stops. Set a departure time, adjust your speed and pause along the way. Restore your real location when you finish.\n\nThis public edition requires an existing pairing file. Installing it over a personal copy replaces that app because both editions use the same bundle ID.",
+    "tintColor": "#2762DA",
+    "releases": [
+      {
+        "version": "3.5.0",
+        "commit": "77ba18d3302125ec82646748fcdb4e64357a8f68",
+        "sha256": "30aa3ec18a76773f5c577152e39711f64c55fd53fb44d8c6a3520674cee26ea0",
+        "notes": "Plan a trip from the map and keep the ETA in view while you adjust the route. In Arizona, a built-in OpenStreetMap index supplies road speeds and signal locations. Red lights are simulated. Online lookup is off by default."
+      },
+      {
+        "version": "3.3.2",
+        "commit": "af1be60ecfaebed8d2b00402ff7cda02c514efc2",
+        "sha256": "348d4cb07c8920287ddeb84489a757448022b63527619ff5b588adf08cde733f",
+        "notes": "Search suggestions stay in place as results change. The map follows your trip more smoothly, and Reduce Motion turns off camera animation."
+      }
+    ]
+  }
+}

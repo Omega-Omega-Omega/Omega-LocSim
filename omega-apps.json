@@ -1,0 +1,66 @@
+{
+  "name": "Omega Apps",
+  "identifier": "com.omega.apps",
+  "version": 2,
+  "sourceURL": "https://raw.githubusercontent.com/Omega-Omega-Omega/Omega-LocSim/main/omega-apps.json",
+  "subtitle": "Public iOS releases from Omega.",
+  "description": "Browse verified public releases of Omega apps for iPhone and iPad. The IPA files are unsigned and require signing before installation.",
+  "website": "https://github.com/Omega-Omega-Omega/Omega-LocSim/releases",
+  "iconURL": "https://raw.githubusercontent.com/Omega-Omega-Omega/Omega-LocSim/77ba18d3302125ec82646748fcdb4e64357a8f68/StikDebug/Assets.xcassets/OmegaLocSim.appiconset/icon-1024.png",
+  "tintColor": "#2762DA",
+  "featuredApps": [
+    "com.omega.locsim"
+  ],
+  "apps": [
+    {
+      "name": "Omega LocSim",
+      "bundleIdentifier": "com.omega.locsim",
+      "developerName": "Omega",
+      "subtitle": "Simulate a location or follow a route.",
+      "localizedDescription": "Drop a pin, search by address or coordinates, or plan a trip with multiple stops. Set a departure time, adjust your speed and pause along the way. Restore your real location when you finish.\n\nThis public edition requires an existing pairing file. Installing it over a personal copy replaces that app because both editions use the same bundle ID.",
+      "iconURL": "https://raw.githubusercontent.com/Omega-Omega-Omega/Omega-LocSim/77ba18d3302125ec82646748fcdb4e64357a8f68/StikDebug/Assets.xcassets/OmegaLocSim.appiconset/icon-1024.png",
+      "tintColor": "#2762DA",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "3.5.0",
+          "buildVersion": "13",
+          "date": "2026-12-14T06:17:04Z",
+          "localizedDescription": "Plan a trip from the map and keep the ETA in view while you adjust the route. In Arizona, a built-in OpenStreetMap index supplies road speeds and signal locations. Red lights are simulated. Online lookup is off by default.",
+          "downloadURL": "https://github.com/Omega-Omega-Omega/Omega-LocSim/releases/download/v3.5.0/omega-locsim-3.5.0-unsigned.ipa",
+          "size": 34148138,
+          "sha256": "30aa3ec18a76773f5c577152e39711f64c55fd53fb44d8c6a3520674cee26ea0",
+          "minOSVersion": "17.4"
+        },
+        {
+          "version": "3.3.2",
+          "buildVersion": "11",
+          "date": "2026-11-12T20:23:27Z",
+          "localizedDescription": "Search suggestions stay in place as results change. The map follows your trip more smoothly, and Reduce Motion turns off camera animation.",
+          "downloadURL": "https://github.com/Omega-Omega-Omega/Omega-LocSim/releases/download/v3.3.2/omega-locsim-3.3.2-unsigned.ipa",
+          "size": 11829844,
+          "sha256": "348d4cb07c8920287ddeb84489a757448022b63527619ff5b588adf08cde733f",
+          "minOSVersion": "17.4"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.security.app-sandbox",
+          "com.apple.security.application-groups",
+          "com.apple.security.files.user-selected.read-only"
+        ],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "Omega LocSim uses the local network to connect to your paired device for location simulation.",
+          "NSLocationAlwaysAndWhenInUseUsageDescription": "Omega LocSim uses your location to show your position on the map and support active simulation in the background.",
+          "NSLocationWhenInUseUsageDescription": "Omega LocSim uses your location to show your position on the map and support active simulation in the background."
+        }
+      },
+      "version": "3.5.0",
+      "versionDate": "2026-12-14T06:17:04Z",
+      "versionDescription": "Plan a trip from the map and keep the ETA in view while you adjust the route. In Arizona, a built-in OpenStreetMap index supplies road speeds and signal locations. Red lights are simulated. Online lookup is off by default.",
+      "downloadURL": "https://github.com/Omega-Omega-Omega/Omega-LocSim/releases/download/v3.5.0/omega-locsim-3.5.0-unsigned.ipa",
+      "size": 34148138
+    }
+  ],
+  "news": []
+}

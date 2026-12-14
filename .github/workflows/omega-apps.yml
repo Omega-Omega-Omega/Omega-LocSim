@@ -1,0 +1,46 @@
+name: Omega Apps source
+
+on:
+  release:
+    types: [published, released, edited, unpublished, deleted]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - omega-apps.json
+      - scripts/omega_apps/**
+      - .github/workflows/omega-apps.yml
+  push:
+    branches: [main]
+    paths:
+      - omega-apps.json
+      - scripts/omega_apps/**
+      - .github/workflows/omega-apps.yml
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name != 'release' || (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Release events point at a tag. Always check the catalog on main instead.
+          ref: ${{ github.event_name == 'release' && 'main' || github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/omega_apps
+      - name: Test release and package checks
+        run: python3 -B -m unittest discover -s scripts/omega_apps -v
+      - name: Rebuild reviewed releases and verify committed JSON
+        run: python3 -B scripts/omega_apps/source.py check
+      - name: Find new public releases for review
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        run: |
+          echo '### Omega Apps release review' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python3 -B scripts/omega_apps/source.py discover | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
